@@ -14,11 +14,20 @@ on:
       - 'contract/contracts/globe-wallet/**'
       - 'contract/contracts/token-wrapper/**'
       - 'contract/scripts/bindings.sh'
+      # Hand edits to generated code must be caught too (issue #380).
+      - 'packages/bindings/**'
+      - 'contract/deployments/**'
+      - 'contract/scripts/check-deployed-bindings.sh'
       - '.github/workflows/contract-bindings.yml'
+  # Daily drift check against the contract actually deployed on testnet.
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
 
 jobs:
   bindings:
     name: Generate & verify TypeScript bindings
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -59,3 +68,31 @@ jobs:
         run: |
           npm run build --workspace packages/bindings/globe-wallet
           npm run type-check --workspace packages/sdk
+
+  # Issue #380: the committed bindings must also describe the wasm that is
+  # live on the network recorded in contract/deployments/<network>.json.
+  # Runs on every main push, nightly and on demand; on pull requests the
+  # source build above is authoritative (a contract change is expected to
+  # be ahead of the deployment until it ships).
+  deployed-bindings:
+    name: Bindings match deployed contract (${{ matrix.network }})
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        network: [testnet]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system libraries
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libudev-dev pkg-config
+
+      - name: Install Stellar CLI
+        run: cargo install --locked stellar-cli --version 27.0.0
+
+      - name: Compare bindings with deployed wasm
+        run: bash contract/scripts/check-deployed-bindings.sh ${{ matrix.network }}

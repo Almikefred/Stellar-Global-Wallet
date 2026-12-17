@@ -33,4 +33,13 @@ module.exports = {
   // transform all of node_modules through Babel instead of the default
   // "ignore everything under node_modules".
   transformIgnorePatterns: [],
+  // Per-file coverage floors, enforced when run with `--coverage` (#382).
+  coverageThreshold: {
+    "./src/services/transactionHistory.ts": {
+      statements: 80,
+      branches: 80,
+      functions: 80,
+      lines: 80,
+    },
+  },
 };

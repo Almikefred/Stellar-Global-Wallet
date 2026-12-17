@@ -392,3 +392,6 @@ pub fn normalize_s(env: &Env, sig: &BytesN<64>) -> BytesN<64> {
     BytesN::from_array(env, &raw)
 }
 
+
+#[cfg(test)]
+mod test;

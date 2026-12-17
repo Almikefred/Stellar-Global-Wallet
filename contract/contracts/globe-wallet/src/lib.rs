@@ -1150,6 +1150,66 @@ impl GlobeWallet {
         Ok(Self::ensure_storage_layout(&env))
     }
 
+    /// Dry run of the storage migration (issue #378): reports what is left
+    /// to move without writing anything, so operators can size batches
+    /// before calling `migrate_storage_layout_batch`.
+    pub fn migration_progress(env: Env) -> MigrationProgress {
+        Self::compute_migration_progress(&env)
+    }
+
+    /// Batched, resumable v1 → v2 migration (issue #378). Copies at most
+    /// `max_items` legacy guardians per call, persisting a cursor between
+    /// calls so a large guardian set never has to fit in one transaction
+    /// budget. The call that copies the last guardian also moves the pending
+    /// recovery proposal and flips the layout marker. Each call emits
+    /// `storage_migration_progress`; the final one also emits
+    /// `storage_migrated` (same payload as the one-shot path).
+    ///
+    /// # Errors
+    /// [`WalletError::InvalidBatchSize`] if `max_items` is zero.
+    pub fn migrate_storage_layout_batch(
+        env: Env,
+        admin: Address,
+        max_items: u32,
+    ) -> Result<MigrationProgress, WalletError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        if max_items == 0 {
+            return Err(WalletError::InvalidBatchSize);
+        }
+        Self::bump_instance_ttl(&env);
+        if Self::storage_layout(env.clone()) >= STORAGE_LAYOUT_VERSION {
+            return Ok(Self::compute_migration_progress(&env));
+        }
+        let instance = env.storage().instance();
+        let legacy: Vec<Address> = instance
+            .get(&DataKey::Guardians)
+            .unwrap_or_else(|| Vec::new(&env));
+        let total = legacy.len();
+        let start: u32 = instance.get(&DataKey::MigrationCursor).unwrap_or(0);
+        let end = start.saturating_add(max_items).min(total);
+        for i in start..end {
+            if let Some(g) = legacy.get(i) {
+                Self::set_guardian_flag(&env, &g);
+            }
+        }
+        if end >= total {
+            // All flags written: record that so the finaliser skips them,
+            // then move the guardian set and proposal and flip the marker.
+            instance.set(&DataKey::MigrationCursor, &total);
+            Self::ensure_storage_layout(&env);
+        } else {
+            instance.set(&DataKey::MigrationCursor, &end);
+        }
+        let progress = Self::compute_migration_progress(&env);
+        emit_event(
+            &env,
+            "storage_migration_progress",
+            (progress.guardians_migrated, progress.guardians_total, progress.complete),
+        );
+        Ok(progress)
+    }
+
 
     /// Configure (or reconfigure) the M-of-N recovery threshold and the
     /// post-quorum timelock delay. Admin-authorized.
@@ -3015,6 +3075,32 @@ impl GlobeWallet {
         env.storage().instance().remove(&DataKey::RecoveryProposal);
     }
 
+    fn compute_migration_progress(env: &Env) -> MigrationProgress {
+        let layout = Self::storage_layout(env.clone());
+        if layout >= STORAGE_LAYOUT_VERSION {
+            return MigrationProgress {
+                layout,
+                guardians_migrated: 0,
+                guardians_total: 0,
+                proposal_pending: false,
+                complete: true,
+            };
+        }
+        let instance = env.storage().instance();
+        let total = instance
+            .get::<_, Vec<Address>>(&DataKey::Guardians)
+            .map(|g| g.len())
+            .unwrap_or(0);
+        let cursor: u32 = instance.get(&DataKey::MigrationCursor).unwrap_or(0);
+        MigrationProgress {
+            layout,
+            guardians_migrated: cursor.min(total),
+            guardians_total: total,
+            proposal_pending: instance.has(&DataKey::RecoveryProposal),
+            complete: false,
+        }
+    }
+
     /// Move v1 instance entries to their v2 persistent keys. Idempotent;
     /// returns `true` only when it actually migrated. Semantics-preserving,
     /// so it needs no extra authorization beyond the caller's own path.
@@ -3026,7 +3112,10 @@ impl GlobeWallet {
         let legacy_guardians: Option<Vec<Address>> = instance.get(&DataKey::Guardians);
         let mut moved_guardians: u32 = 0;
         if let Some(guardians) = legacy_guardians {
-            for g in guardians.iter() {
+            // Guardians before the batch cursor (issue #378) were already
+            // flagged by `migrate_storage_layout_batch`.
+            let done: u32 = instance.get(&DataKey::MigrationCursor).unwrap_or(0);
+            for g in guardians.iter().skip(done as usize) {
                 Self::set_guardian_flag(env, &g);
             }
             moved_guardians = guardians.len();
@@ -3040,6 +3129,7 @@ impl GlobeWallet {
         instance.remove(&DataKey::Guardians);
         instance.remove(&DataKey::GuardianMembership);
         instance.remove(&DataKey::RecoveryProposal);
+        instance.remove(&DataKey::MigrationCursor);
         instance.set(&DataKey::StorageLayout, &STORAGE_LAYOUT_VERSION);
         emit_event(env, "storage_migrated", (STORAGE_LAYOUT_VERSION, moved_guardians, moved_proposal));
         true
@@ -6049,6 +6139,92 @@ mod tests {
         assert_versioned_events(&env, "storage_migrated");
         assert_eq!(client.storage_layout(), STORAGE_LAYOUT_VERSION);
         assert_eq!(client.guardians(), legacy);
+    }
+
+    fn seed_legacy_guardians(env: &Env, cid: &Address, n: u32) -> Vec<Address> {
+        let mut legacy: Vec<Address> = Vec::new(env);
+        for _ in 0..n {
+            legacy.push_back(Address::generate(env));
+        }
+        env.as_contract(cid, || {
+            env.storage().instance().remove(&DataKey::StorageLayout);
+            env.storage().instance().set(&DataKey::Guardians, &legacy);
+        });
+        legacy
+    }
+
+    #[test]
+    fn test_migration_progress_is_a_dry_run() {
+        let (env, cid, _admin, client) = setup();
+        let legacy = seed_legacy_guardians(&env, &cid, 5);
+        let p = client.migration_progress();
+        assert_eq!(p.layout, 1);
+        assert_eq!(p.guardians_total, 5);
+        assert_eq!(p.guardians_migrated, 0);
+        assert!(!p.complete);
+        // Nothing written.
+        assert_eq!(client.storage_layout(), 1);
+        env.as_contract(&cid, || {
+            assert!(!env
+                .storage()
+                .persistent()
+                .has(&DataKey::GuardianFlag(legacy.get(0).unwrap())));
+        });
+    }
+
+    #[test]
+    fn test_batched_migration_resumes_across_calls() {
+        let (env, cid, admin, client) = setup();
+        let legacy = seed_legacy_guardians(&env, &cid, 5);
+
+        let p = client.migrate_storage_layout_batch(&admin, &2);
+        assert_eq!((p.guardians_migrated, p.guardians_total, p.complete), (2, 5, false));
+        assert_eq!(client.storage_layout(), 1);
+        assert_versioned_events(&env, "storage_migration_progress");
+        // Already-migrated guardians stay recognised mid-migration.
+        assert_eq!(client.guardians(), legacy);
+
+        let p = client.migrate_storage_layout_batch(&admin, &2);
+        assert_eq!((p.guardians_migrated, p.complete), (4, false));
+
+        let p = client.migrate_storage_layout_batch(&admin, &2);
+        assert!(p.complete);
+        assert_eq!(client.storage_layout(), STORAGE_LAYOUT_VERSION);
+        assert_eq!(client.guardians(), legacy);
+        env.as_contract(&cid, || {
+            assert!(!env.storage().instance().has(&DataKey::MigrationCursor));
+            for g in legacy.iter() {
+                assert!(env.storage().persistent().has(&DataKey::GuardianFlag(g)));
+            }
+        });
+
+        // Further calls are a no-op.
+        assert!(client.migrate_storage_layout_batch(&admin, &2).complete);
+    }
+
+    #[test]
+    fn test_batched_migration_rejects_zero_batch_and_non_admin() {
+        let (env, cid, admin, client) = setup();
+        seed_legacy_guardians(&env, &cid, 3);
+        assert_eq!(
+            client.try_migrate_storage_layout_batch(&admin, &0),
+            Err(Ok(WalletError::InvalidBatchSize))
+        );
+        let stranger = Address::generate(&env);
+        assert!(client.try_migrate_storage_layout_batch(&stranger, &1).is_err());
+        assert_eq!(client.migration_progress().guardians_migrated, 0);
+    }
+
+    #[test]
+    fn test_one_shot_migration_clears_batch_cursor() {
+        let (env, cid, admin, client) = setup();
+        seed_legacy_guardians(&env, &cid, 4);
+        client.migrate_storage_layout_batch(&admin, &1);
+        assert!(client.migrate_storage_layout(&admin));
+        env.as_contract(&cid, || {
+            assert!(!env.storage().instance().has(&DataKey::MigrationCursor));
+        });
+        assert!(client.migration_progress().complete);
     }
 
     #[test]
