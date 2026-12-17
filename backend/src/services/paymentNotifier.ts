@@ -629,3 +629,30 @@ async function handlePayment(
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+/** Minimal Redis surface the notifier needs; lets tests inject a fake. */
+export type NotifierRedisPort = Pick<
+  ReturnType<typeof createClient>,
+  "isOpen" | "connect" | "get" | "set"
+>;
+
+/**
+ * Test-only seams (#381). Exposes the pure helpers and per-record handlers
+ * so they can be exercised without Horizon, Redis or Postgres, and lets a
+ * test inject the Redis client used for dedup/cursor storage.
+ */
+export const __testing = {
+  BloomFilter,
+  loadWatchedAccounts,
+  handlePayment,
+  handleOperation,
+  extractExpiry,
+  findAbsoluteTime,
+  formatAssetLabel,
+  markSeen,
+  loadCursor,
+  saveCursor,
+  setRedisClient(client: NotifierRedisPort | undefined): void {
+    dedupClient = client as ReturnType<typeof createClient> | undefined;
+  },
+};

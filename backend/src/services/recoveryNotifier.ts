@@ -441,8 +441,13 @@ function extractAddress(value: SorobanEventValue): string | null {
 
 function extractGuardianAddresses(val: SorobanEventValue): string[] {
   if (!val || !val.value) return [];
-  if (Array.isArray(val.value)) {
-    return (val.value as unknown[])
+  // `recovery.initiated` may carry `{ owner, guardians: [...] }`; the owner
+  // is read by extractAddress and the guardian list lives under `guardians`.
+  const list = Array.isArray(val.value)
+    ? val.value
+    : (val.value as { guardians?: unknown }).guardians;
+  if (Array.isArray(list)) {
+    return (list as unknown[])
       .map((v) => (typeof v === "string" ? v : null))
       .filter((v): v is string => v !== null && v.startsWith("G"));
   }
@@ -452,3 +457,26 @@ function extractGuardianAddresses(val: SorobanEventValue): string[] {
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+/** Minimal Redis surface the notifier needs; lets tests inject a fake. */
+export type RecoveryRedisPort = Pick<
+  ReturnType<typeof createClient>,
+  "isOpen" | "connect" | "set"
+>;
+
+/**
+ * Test-only seams (#383). Exposes the event handler and parsers so they can
+ * be exercised without Soroban RPC, Redis or Postgres, and lets a test inject
+ * the Redis client used for event dedup.
+ */
+export const __testing = {
+  processEvent,
+  pollEvents,
+  markSeen,
+  extractTopicString,
+  extractAddress,
+  extractGuardianAddresses,
+  setRedisClient(client: RecoveryRedisPort | undefined): void {
+    dedupClient = client as ReturnType<typeof createClient> | undefined;
+  },
+};

@@ -3140,6 +3140,9 @@ impl GlobeWallet {
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
+//
+// Tests and test-only contract doubles (e.g. the reentrant `MaliciousToken`)
+// live in `tests.rs` so they never ship in, or clutter, the production crate.
 
 #[cfg(test)]
 mod tests {
