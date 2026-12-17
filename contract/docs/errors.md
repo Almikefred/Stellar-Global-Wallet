@@ -122,4 +122,7 @@ If any new variant is added to `pub enum WalletError` in Rust without a correspo
 | 1048 | `NoPendingGuardianChange` | `NO_PENDING_GUARDIAN_CHANGE` |
 | 1049 | `GuardianChangeNotReady` | `GUARDIAN_CHANGE_NOT_READY` |
 | 1050 | `RecoveryCancelNotAllowed` | `RECOVERY_CANCEL_NOT_ALLOWED` |
+| 1051 | `NoPendingRoleGrant` | `NO_PENDING_ROLE_GRANT` |
+| 1052 | `RoleGrantNotReady` | `ROLE_GRANT_NOT_READY` |
+| 1053 | `RoleGrantAlreadyPending` | `ROLE_GRANT_ALREADY_PENDING` |
 <!-- END GENERATED ERROR CODES -->

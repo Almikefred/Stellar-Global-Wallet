@@ -204,6 +204,26 @@ export const migrations: Migration[] = [
       await client.query(`DROP TABLE IF EXISTS transaction_status CASCADE;`);
     },
   },
+  {
+    // Expo push tickets awaiting receipt processing (#369). Receipts are
+    // the main signal for dead tokens (DeviceNotRegistered).
+    name: "007_push_tickets",
+    up: async (client) => {
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS push_tickets (
+          ticket_id TEXT PRIMARY KEY,
+          account VARCHAR(56) NOT NULL,
+          token TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS push_tickets_created_idx
+          ON push_tickets (created_at);
+      `);
+    },
+    down: async (client) => {
+      await client.query(`DROP TABLE IF EXISTS push_tickets CASCADE;`);
+    },
+  },
 ];
 
 /** Arbitrary constant key for the migration advisory lock. */

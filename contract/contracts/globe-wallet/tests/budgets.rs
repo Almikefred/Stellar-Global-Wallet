@@ -220,6 +220,9 @@ fn measure_all() -> BTreeMap<std::string::String, Cost> {
     // ── roles & pause (#190, #191) ──
     let pauser = Address::generate(&env);
     r.measure("globe_wallet.grant_role", || w.grant_role(&admin, &Role::Pauser, &pauser));
+    // Role grants are timelocked (#377): wait out the delay, then apply.
+    env.ledger().with_mut(|l| l.sequence_number += GlobeWallet::ROLE_GRANT_DELAY_LEDGERS);
+    w.execute_role_grant(&admin, &Role::Pauser, &pauser);
     r.measure("globe_wallet.has_role", || w.has_role(&Role::Pauser, &pauser));
     r.measure("globe_wallet.pause", || w.pause(&pauser));
     r.measure("globe_wallet.is_paused", || w.is_paused());

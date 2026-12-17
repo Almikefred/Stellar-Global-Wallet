@@ -91,6 +91,9 @@ pub enum DataKey {
     GuardianFlag(Address),
     PendingRecovery,
     StorageLayout,
+    /// Timelocked role grant awaiting `execute_role_grant` (issue #377):
+    /// (role, account) → ledger at which the grant becomes executable.
+    PendingRoleGrant(Role, Address),
 }
 
 // ── Roles (issue #190) ────────────────────────────────────────────────────────
@@ -216,6 +219,25 @@ pub struct RoleGrantedEvent {
     pub role: Role,
     pub account: Address,
     pub granted_by: Address,
+}
+
+/// @event role_grant_proposed
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoleGrantProposedEvent {
+    pub role: Role,
+    pub account: Address,
+    pub proposed_by: Address,
+    pub ready_at: u32,
+}
+
+/// @event role_grant_cancelled
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoleGrantCancelledEvent {
+    pub role: Role,
+    pub account: Address,
+    pub cancelled_by: Address,
 }
 
 /// @event role_revoked
@@ -564,6 +586,13 @@ pub enum WalletError {
     NoPendingGuardianChange = 1048,
     GuardianChangeNotReady = 1049,
     RecoveryCancelNotAllowed = 1050,
+    /// No timelocked grant is queued for this (role, account) (issue #377).
+    NoPendingRoleGrant = 1051,
+    /// The role-grant timelock has not elapsed yet (issue #377).
+    RoleGrantNotReady = 1052,
+    /// A grant for this (role, account) is already queued, or the account
+    /// already holds the role (issue #377).
+    RoleGrantAlreadyPending = 1053,
 }
 
 // ── Contract ──────────────────────────────────────────────────────────────────
@@ -625,6 +654,14 @@ impl GlobeWallet {
     /// `recovery_quorum_reached` event, without needlessly delaying a
     /// legitimate lost-device recovery that quorum has already vetted.
     pub const MIN_RECOVERY_DELAY_LEDGERS: u32 = LEDGERS_PER_DAY;
+
+    /// Delay between `grant_role` (propose) and `execute_role_grant`
+    /// (issue #377). Upgrades and admin changes are already timelocked; a
+    /// role grant must be too, or a compromised admin key could instantly
+    /// hand itself (or an accomplice) a privileged role. One day gives
+    /// monitoring (`role_grant_proposed`) time to alert and the multisig
+    /// time to `cancel_role_grant` / rotate the admin.
+    pub const ROLE_GRANT_DELAY_LEDGERS: u32 = LEDGERS_PER_DAY;
 
     /// How often (in ledgers) an off-chain keeper should call
     /// [`Self::extend_user_ttl`] for each active wallet (issue #185). One
@@ -2298,11 +2335,68 @@ impl GlobeWallet {
 
     // ── Roles & pause (issue #190) ───────────────────────────────────────────
 
-    /// Admin: grant `role` to `account`.
+    /// Admin: **propose** granting `role` to `account` (issue #377).
+    ///
+    /// The grant does not take effect immediately: it is queued and becomes
+    /// executable via [`Self::execute_role_grant`] after
+    /// [`Self::ROLE_GRANT_DELAY_LEDGERS`]. Emits `role_grant_proposed`.
+    ///
+    /// # Errors
+    /// * [`WalletError::Unauthorized`] — caller is not the admin.
+    /// * [`WalletError::RoleGrantAlreadyPending`] — already queued or held.
     pub fn grant_role(env: Env, admin: Address, role: Role, account: Address) -> Result<(), WalletError> {
         admin.require_auth();
         Self::require_admin(&env, &admin)?;
+        let key = DataKey::PendingRoleGrant(role, account.clone());
+        if env.storage().instance().has(&key)
+            || env
+                .storage()
+                .instance()
+                .get::<_, bool>(&DataKey::RoleMember(role, account.clone()))
+                .unwrap_or(false)
+        {
+            return Err(WalletError::RoleGrantAlreadyPending);
+        }
         Self::bump_instance_ttl(&env);
+        let ready_at = env
+            .ledger()
+            .sequence()
+            .saturating_add(Self::ROLE_GRANT_DELAY_LEDGERS);
+        env.storage().instance().set(&key, &ready_at);
+        emit_event(
+            &env,
+            "role_grant_proposed",
+            RoleGrantProposedEvent {
+                role,
+                account,
+                proposed_by: admin,
+                ready_at,
+            },
+        );
+        Ok(())
+    }
+
+    /// Admin: apply a queued role grant once its timelock has elapsed
+    /// (issue #377). Emits `role_granted`.
+    ///
+    /// # Errors
+    /// * [`WalletError::Unauthorized`] — caller is not the admin.
+    /// * [`WalletError::NoPendingRoleGrant`] — nothing queued.
+    /// * [`WalletError::RoleGrantNotReady`] — the delay has not elapsed.
+    pub fn execute_role_grant(env: Env, admin: Address, role: Role, account: Address) -> Result<(), WalletError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        let key = DataKey::PendingRoleGrant(role, account.clone());
+        let ready_at: u32 = env
+            .storage()
+            .instance()
+            .get(&key)
+            .ok_or(WalletError::NoPendingRoleGrant)?;
+        if env.ledger().sequence() < ready_at {
+            return Err(WalletError::RoleGrantNotReady);
+        }
+        Self::bump_instance_ttl(&env);
+        env.storage().instance().remove(&key);
         env.storage()
             .instance()
             .set(&DataKey::RoleMember(role, account.clone()), &true);
@@ -2318,7 +2412,47 @@ impl GlobeWallet {
         Ok(())
     }
 
+    /// Admin: drop a queued role grant before it executes (issue #377).
+    /// Emits `role_grant_cancelled`.
+    ///
+    /// # Errors
+    /// * [`WalletError::Unauthorized`] — caller is not the admin.
+    /// * [`WalletError::NoPendingRoleGrant`] — nothing queued.
+    pub fn cancel_role_grant(env: Env, admin: Address, role: Role, account: Address) -> Result<(), WalletError> {
+        admin.require_auth();
+        Self::require_admin(&env, &admin)?;
+        let key = DataKey::PendingRoleGrant(role, account.clone());
+        if !env.storage().instance().has(&key) {
+            return Err(WalletError::NoPendingRoleGrant);
+        }
+        Self::bump_instance_ttl(&env);
+        env.storage().instance().remove(&key);
+        emit_event(
+            &env,
+            "role_grant_cancelled",
+            RoleGrantCancelledEvent {
+                role,
+                account,
+                cancelled_by: admin,
+            },
+        );
+        Ok(())
+    }
+
+    /// Ledger at which a queued grant of `role` to `account` becomes
+    /// executable, if one is queued.
+    pub fn pending_role_grant(env: Env, role: Role, account: Address) -> Option<u32> {
+        env.storage()
+            .instance()
+            .get(&DataKey::PendingRoleGrant(role, account))
+    }
+
     /// Admin: revoke `role` from `account`.
+    ///
+    /// Deliberately **not** timelocked (issue #377): revocation only removes
+    /// privilege, and delaying it would keep a compromised role holder
+    /// active for the whole window. It also drops any queued grant of the
+    /// same role to the same account.
     pub fn revoke_role(env: Env, admin: Address, role: Role, account: Address) -> Result<(), WalletError> {
         admin.require_auth();
         Self::require_admin(&env, &admin)?;
@@ -2326,6 +2460,9 @@ impl GlobeWallet {
         env.storage()
             .instance()
             .remove(&DataKey::RoleMember(role, account.clone()));
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingRoleGrant(role, account.clone()));
         emit_event(
             &env,
             "role_revoked",
@@ -2968,6 +3105,16 @@ mod tests {
             let asset = AssetInfo { code, issuer: Some(Address::generate(env)) };
             client.add_asset(user, &asset);
         }
+    }
+
+    /// Propose + wait out the timelock + execute a role grant (issue #377),
+    /// restoring the ledger sequence afterwards so callers' timing is intact.
+    fn grant_now(env: &Env, client: &GlobeWalletClient, admin: &Address, role: Role, account: &Address) {
+        let seq = env.ledger().sequence();
+        client.grant_role(admin, &role, account);
+        env.ledger().with_mut(|l| l.sequence_number = seq + GlobeWallet::ROLE_GRANT_DELAY_LEDGERS);
+        client.execute_role_grant(admin, &role, account);
+        env.ledger().with_mut(|l| l.sequence_number = seq);
     }
 
     fn setup() -> (Env, Address, Address, GlobeWalletClient<'static>) {
@@ -5694,7 +5841,7 @@ mod tests {
         let ready_at = client.pending_allowed_token(&token_id).unwrap().ready_at;
         env.ledger().with_mut(|l| l.sequence_number = ready_at);
         let pauser = Address::generate(&env);
-        client.grant_role(&admin, &Role::Pauser, &pauser);
+        grant_now(&env, &client, &admin, Role::Pauser, &pauser);
         assert_eq!(
             client.try_execute_allowed_token(&pauser, &token_id),
             Err(Ok(WalletError::Unauthorized))
@@ -5715,7 +5862,7 @@ mod tests {
     fn test_allowlist_manager_role_can_curate_but_not_upgrade_or_pause() {
         let (env, _wallet_id, admin, client, _wrapper_client) = setup_wiring();
         let manager = Address::generate(&env);
-        client.grant_role(&admin, &Role::AllowlistManager, &manager);
+        grant_now(&env, &client, &admin, Role::AllowlistManager, &manager);
         assert!(client.has_role(&Role::AllowlistManager, &manager));
         assert!(!client.has_role(&Role::Upgrader, &manager));
 
@@ -5744,7 +5891,7 @@ mod tests {
     fn test_upgrader_role_can_propose_upgrade_but_not_curate_or_pause() {
         let (env, _cid, admin, client) = setup();
         let upgrader = Address::generate(&env);
-        client.grant_role(&admin, &Role::Upgrader, &upgrader);
+        grant_now(&env, &client, &admin, Role::Upgrader, &upgrader);
         let hash = BytesN::from_array(&env, &[9u8; 32]);
         client.propose_upgrade(&upgrader, &hash, &GlobeWallet::MIN_UPGRADE_DELAY_LEDGERS);
         assert_eq!(client.pending_upgrade().unwrap().proposed_by, upgrader);
@@ -5761,7 +5908,7 @@ mod tests {
     fn test_pauser_role_blocks_send_and_cannot_upgrade() {
         let (env, wallet_id, admin, client, wrapper_client) = setup_wiring();
         let pauser = Address::generate(&env);
-        client.grant_role(&admin, &Role::Pauser, &pauser);
+        grant_now(&env, &client, &admin, Role::Pauser, &pauser);
         let user = Address::generate(&env);
         let to = Address::generate(&env);
         let _code = String::from_str(&env, "XLM");
@@ -5797,7 +5944,7 @@ mod tests {
     fn test_revoked_role_is_rejected_and_events_emitted() {
         let (env, _cid, admin, client) = setup();
         let pauser = Address::generate(&env);
-        client.grant_role(&admin, &Role::Pauser, &pauser);
+        grant_now(&env, &client, &admin, Role::Pauser, &pauser);
         let (_, data) = find_event(&env, "role_granted").expect("role_granted");
         let granted = RoleGrantedEvent::try_from_val(&env, &data).unwrap();
         assert_eq!(granted.role, Role::Pauser);
@@ -5822,7 +5969,7 @@ mod tests {
             client.try_grant_role(&outsider, &Role::Upgrader, &outsider),
             Err(Ok(WalletError::Unauthorized))
         );
-        client.grant_role(&admin, &Role::Upgrader, &holder);
+        grant_now(&env, &client, &admin, Role::Upgrader, &holder);
         assert_eq!(
             client.try_revoke_role(&outsider, &Role::Upgrader, &holder),
             Err(Ok(WalletError::Unauthorized))
@@ -5837,7 +5984,7 @@ mod tests {
         let (env, _cid, admin, client) = setup();
         let user = Address::generate(&env);
         client.add_asset(&user, &xlm(&env));
-        client.grant_role(&admin, &Role::Pauser, &user);
+        grant_now(&env, &client, &admin, Role::Pauser, &user);
         let mut seen = 0;
         for (_contract_id, topics, _data) in all_events(&env) {
             assert_eq!(topics.len(), 2, "topics must be (name, version)");
@@ -6183,5 +6330,146 @@ mod tests {
         let (env, _cid, _admin, client) = setup();
         let user = Address::generate(&env);
         assert_eq!(client.extend_user_ttl(&user), 0);
+    }
+
+    // ── Issue #376: pause scope never blocks recovery ────────────────────────
+
+    /// Both pause switches (`pause` / `pause_sends`) only gate `send`.
+    /// Recovery, guardian management and admin rotation stay available so
+    /// an attacker holding the pauser key cannot freeze the wallet's escape
+    /// hatch.
+    #[test]
+    fn test_recovery_executes_while_sends_and_contract_paused() {
+        let (env, admin, guardians, client) = setup_with_guardians(3);
+        client.set_recovery_config(&admin, &2u32, &GlobeWallet::MIN_RECOVERY_DELAY_LEDGERS);
+        let pauser = Address::generate(&env);
+        client.set_pauser(&admin, &Some(pauser.clone()));
+        grant_now(&env, &client, &admin, Role::Pauser, &pauser);
+        client.pause_sends(&pauser);
+        client.pause(&pauser);
+        assert!(client.is_send_paused());
+        assert!(client.is_paused());
+
+        let new_admin = Address::generate(&env);
+        client.initiate_recovery(&guardians.get(0).unwrap(), &new_admin);
+        client.approve_recovery(&guardians.get(1).unwrap());
+        client.revoke_recovery_approval(&guardians.get(1).unwrap());
+        client.approve_recovery(&guardians.get(1).unwrap());
+        env.ledger()
+            .with_mut(|l| l.sequence_number += GlobeWallet::MIN_RECOVERY_DELAY_LEDGERS);
+        client.execute_recovery();
+        assert_eq!(client.admin(), new_admin);
+        // Pause state survives recovery; the recovered admin can lift it.
+        assert!(client.is_send_paused());
+        client.unpause_sends(&new_admin);
+        client.unpause(&new_admin);
+        assert!(!client.is_send_paused());
+        assert!(!client.is_paused());
+    }
+
+    #[test]
+    fn test_guardian_changes_and_admin_transfer_work_while_paused() {
+        let (env, admin, guardians, client) = setup_with_guardians(3);
+        client.set_recovery_config(&admin, &2u32, &GlobeWallet::MIN_RECOVERY_DELAY_LEDGERS);
+        client.pause_sends(&admin);
+        client.pause(&admin);
+
+        let extra = Address::generate(&env);
+        client.add_guardian(&admin, &extra);
+        env.ledger()
+            .with_mut(|l| l.sequence_number += GlobeWallet::MIN_RECOVERY_DELAY_LEDGERS);
+        client.apply_guardian_change();
+        assert_eq!(client.guardians().len(), 4);
+
+        client.initiate_recovery(&guardians.get(0).unwrap(), &Address::generate(&env));
+        client.cancel_recovery(&admin);
+
+        let next = Address::generate(&env);
+        client.propose_admin(&admin, &next);
+        client.accept_admin(&next);
+        assert_eq!(client.admin(), next);
+    }
+
+    // ── Issue #377: timelocked role grants ───────────────────────────────────
+
+    #[test]
+    fn test_role_grant_before_delay_fails() {
+        let (env, _cid, admin, client) = setup();
+        let pauser = Address::generate(&env);
+        client.grant_role(&admin, &Role::Pauser, &pauser);
+        let (_, data) = find_event(&env, "role_grant_proposed").expect("role_grant_proposed");
+        let ev = RoleGrantProposedEvent::try_from_val(&env, &data).unwrap();
+        let ready_at = ev.ready_at;
+        assert_eq!(ready_at, env.ledger().sequence() + GlobeWallet::ROLE_GRANT_DELAY_LEDGERS);
+        assert_eq!(client.pending_role_grant(&Role::Pauser, &pauser), Some(ready_at));
+        assert!(!client.has_role(&Role::Pauser, &pauser));
+        assert_eq!(client.try_pause(&pauser), Err(Ok(WalletError::Unauthorized)));
+
+        env.ledger().with_mut(|l| l.sequence_number = ready_at - 1);
+        assert_eq!(
+            client.try_execute_role_grant(&admin, &Role::Pauser, &pauser),
+            Err(Ok(WalletError::RoleGrantNotReady))
+        );
+
+        env.ledger().with_mut(|l| l.sequence_number = ready_at);
+        client.execute_role_grant(&admin, &Role::Pauser, &pauser);
+        assert!(find_event(&env, "role_granted").is_some());
+        assert!(client.has_role(&Role::Pauser, &pauser));
+        assert_eq!(client.pending_role_grant(&Role::Pauser, &pauser), None);
+    }
+
+    #[test]
+    fn test_role_grant_can_be_cancelled_and_rejects_duplicates() {
+        let (env, _cid, admin, client) = setup();
+        let upgrader = Address::generate(&env);
+        client.grant_role(&admin, &Role::Upgrader, &upgrader);
+        assert_eq!(
+            client.try_grant_role(&admin, &Role::Upgrader, &upgrader),
+            Err(Ok(WalletError::RoleGrantAlreadyPending))
+        );
+        client.cancel_role_grant(&admin, &Role::Upgrader, &upgrader);
+        assert!(find_event(&env, "role_grant_cancelled").is_some());
+        env.ledger()
+            .with_mut(|l| l.sequence_number += GlobeWallet::ROLE_GRANT_DELAY_LEDGERS);
+        assert_eq!(
+            client.try_execute_role_grant(&admin, &Role::Upgrader, &upgrader),
+            Err(Ok(WalletError::NoPendingRoleGrant))
+        );
+        assert_eq!(
+            client.try_cancel_role_grant(&admin, &Role::Upgrader, &upgrader),
+            Err(Ok(WalletError::NoPendingRoleGrant))
+        );
+    }
+
+    #[test]
+    fn test_only_admin_can_execute_or_cancel_role_grant() {
+        let (env, _cid, admin, client) = setup();
+        let outsider = Address::generate(&env);
+        client.grant_role(&admin, &Role::AllowlistManager, &outsider);
+        env.ledger()
+            .with_mut(|l| l.sequence_number += GlobeWallet::ROLE_GRANT_DELAY_LEDGERS);
+        assert_eq!(
+            client.try_execute_role_grant(&outsider, &Role::AllowlistManager, &outsider),
+            Err(Ok(WalletError::Unauthorized))
+        );
+        assert_eq!(
+            client.try_cancel_role_grant(&outsider, &Role::AllowlistManager, &outsider),
+            Err(Ok(WalletError::Unauthorized))
+        );
+    }
+
+    #[test]
+    fn test_revoke_role_is_immediate_and_drops_pending_grant() {
+        let (env, _cid, admin, client) = setup();
+        let pauser = Address::generate(&env);
+        client.grant_role(&admin, &Role::Pauser, &pauser);
+        client.revoke_role(&admin, &Role::Pauser, &pauser);
+        assert_eq!(client.pending_role_grant(&Role::Pauser, &pauser), None);
+        env.ledger()
+            .with_mut(|l| l.sequence_number += GlobeWallet::ROLE_GRANT_DELAY_LEDGERS);
+        assert_eq!(
+            client.try_execute_role_grant(&admin, &Role::Pauser, &pauser),
+            Err(Ok(WalletError::NoPendingRoleGrant))
+        );
     }
 }

@@ -346,3 +346,6 @@ fn scale_amount(whole_amount: i128, decimals: u32) -> Result<i128, WrapperError>
         .checked_mul(factor)
         .ok_or(WrapperError::InvalidAmount)
 }
+
+#[cfg(test)]
+mod test;

@@ -24,6 +24,7 @@
 
 import https from "https";
 import { Device } from "./deviceRegistry";
+import { pool } from "../db";
 import { metrics } from "./metrics";
 
 export interface PushMessage {
@@ -33,6 +34,9 @@ export interface PushMessage {
 }
 
 const EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send";
+const EXPO_RECEIPTS_URL = "https://exp.host/--/api/v2/push/getReceipts";
+/** Expo accepts at most 1000 ticket ids per getReceipts request. */
+export const EXPO_RECEIPT_BATCH = 1000;
 
 // Per-user rate limiting (tokens, burst capacity)
 const RATE_LIMIT_TOKENS = 10; // tokens per period
@@ -163,8 +167,63 @@ async function sendExpoPush(
     Accept: "application/json",
   });
 
+  // Store the ticket id so the cleanup worker can fetch its receipt later.
+  const ticketId = extractExpoTicketId(response.body);
+  if (ticketId) {
+    try {
+      await pool.query(
+        `INSERT INTO push_tickets (ticket_id, account, token) VALUES ($1, $2, $3)
+         ON CONFLICT (ticket_id) DO NOTHING`,
+        [ticketId, account, token]
+      );
+    } catch (err) {
+      console.error("[push] failed to store expo ticket", (err as Error).message);
+    }
+  }
+
   // Process Expo receipt
   return processExpoReceipt(response, token, account);
+}
+
+/** Extracts the ticket id from an Expo push/send response, if any. */
+export function extractExpoTicketId(rawBody: string): string | null {
+  try {
+    const body = JSON.parse(rawBody);
+    const data = Array.isArray(body?.data) ? body.data[0] : body?.data;
+    if (data && data.status === "ok" && typeof data.id === "string") return data.id;
+  } catch {
+    /* ignore malformed body */
+  }
+  return null;
+}
+
+export interface ExpoReceipt {
+  status: "ok" | "error";
+  message?: string;
+  details?: { error?: string };
+}
+
+/**
+ * Fetches receipts for up to EXPO_RECEIPT_BATCH ticket ids.
+ * Returns a map of ticket id -> receipt (tickets not yet ready are absent).
+ */
+export async function fetchExpoReceipts(
+  ticketIds: string[]
+): Promise<Record<string, ExpoReceipt>> {
+  if (ticketIds.length === 0) return {};
+  if (ticketIds.length > EXPO_RECEIPT_BATCH) {
+    throw new Error(`at most ${EXPO_RECEIPT_BATCH} ticket ids per request`);
+  }
+  const response = await httpsPostRaw(
+    EXPO_RECEIPTS_URL,
+    JSON.stringify({ ids: ticketIds }),
+    { "Content-Type": "application/json", Accept: "application/json" }
+  );
+  if (response.status < 200 || response.status >= 300) {
+    throw new Error(`expo getReceipts returned HTTP ${response.status}`);
+  }
+  const body = JSON.parse(response.body);
+  return (body?.data ?? {}) as Record<string, ExpoReceipt>;
 }
 
 /**
