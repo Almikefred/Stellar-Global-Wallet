@@ -36,3 +36,21 @@ tests:
               tier: warning
             exp_annotations:
               summary: "Activity feed indexer is lagging behind Stellar ledger tip"
+
+  # Test Case (#367): repeated indexer poll errors
+  - interval: 1m
+    input_series:
+      - series: 'activity_feed_indexer_poll_errors_total{contract="CBGLPMNS"}'
+        values: '0+2x15'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ActivityFeedIndexerPollErrors
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              tier: warning
+              contract: CBGLPMNS
+            exp_annotations:
+              summary: "Activity feed indexer polls are failing"
+              description: "20 activity feed indexer polls failed in the last 10 minutes."
+

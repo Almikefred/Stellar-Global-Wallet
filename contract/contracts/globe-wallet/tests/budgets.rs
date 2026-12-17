@@ -17,6 +17,13 @@
 //!
 //! Every entry point is measured on a "warm" path (state it needs already
 //! exists) so an extra storage read/write shows up as a CPU/memory jump.
+//!
+//! `send` worst case (#375): `send`/`record_spend` only touch keys for the
+//! one `(user, token_id)` being spent — no scan of the user's tracked assets
+//! or other limits — and `add_asset` caps a user at `GlobeWallet::MAX_ASSETS`.
+//! `globe_wallet.send_max_assets` records the cost with that bound reached,
+//! and `send_cost_bounded_with_max_tracked_assets` fails if it grows with the
+//! asset count or exceeds 25% of the per-transaction CPU limit.
 
 use globe_wallet::{AssetInfo, DataKey, GlobeWallet, GlobeWalletClient, Role};
 use soroban_sdk::{
@@ -75,6 +82,25 @@ fn register_wrapper(env: &Env) -> Address {
         }
         Err(_) => env.register_contract(None, TokenWrapper),
     }
+}
+
+/// Soroban per-transaction CPU instruction limit (network config, protocol 22+).
+const TX_CPU_LIMIT: u64 = 100_000_000;
+/// Worst-case `send` must stay under this share of the tx limit (#375).
+const SEND_MAX_SHARE_PCT: u64 = 25;
+
+/// Track `GlobeWallet::MAX_ASSETS` assets for `user`, each with its own
+/// spend limit and a recorded spend (the most per-user state a user can hold).
+fn fill_tracked_assets(env: &Env, w: &GlobeWalletClient, user: &Address) {
+    let have = w.get_assets(user).len();
+    for i in have..GlobeWallet::MAX_ASSETS {
+        let code = String::from_str(env, &format!("A{i}"));
+        w.add_asset(user, &AssetInfo { code, issuer: Some(Address::generate(env)) });
+        let t = Address::generate(env);
+        w.set_spend_limit(user, &t, &1_000_000);
+        w.record_spend(user, &t, &1);
+    }
+    assert_eq!(w.get_assets(user).len(), GlobeWallet::MAX_ASSETS);
 }
 
 /// Every entry point, in call order. Keep in sync with the contracts:
@@ -216,6 +242,12 @@ fn measure_all() -> BTreeMap<std::string::String, Cost> {
     let spender = Address::generate(&env);
     tw.approve(&user, &spender, &token_id, &1_000, &expiry, &None);
     r.measure("token_wrapper.transfer_from", || tw.transfer_from(&spender, &token_id, &user, &to, &10, &None));
+
+    // ── worst case: send with MAX_ASSETS tracked assets and limits (#375) ──
+    // `send` must not scale with the user's per-user data. Fill the asset
+    // list to the bound and give every slot its own spend limit, then send.
+    fill_tracked_assets(&env, &w, &user);
+    r.measure("globe_wallet.send_max_assets", || w.send(&user, &token_id, &to, &100));
 
     // ── roles & pause (#190, #191) ──
     let pauser = Address::generate(&env);
@@ -382,4 +414,65 @@ fn regression_detector_flags_extra_cost() {
     assert!(compare(&now, &base).1.is_empty());
     let parsed = parse_baseline(&render_baseline(&base));
     assert_eq!(parsed, base);
+}
+
+/// #375: `send` cost is bounded and independent of how many assets the user
+/// tracks. Two fresh users send the same token; one tracks a single asset,
+/// the other `MAX_ASSETS` (each with a spend limit). Their costs must match
+/// within tolerance and the worst case must leave a wide margin under the
+/// network's per-transaction CPU limit.
+#[test]
+fn send_cost_bounded_with_max_tracked_assets() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+    let admin = Address::generate(&env);
+    let wallet_id = register_wallet(&env, &admin);
+    let w = GlobeWalletClient::new(&env, &wallet_id);
+    let wrapper_id = register_wrapper(&env);
+    let tw = TokenWrapperClient::new(&env, &wrapper_id);
+    w.set_token_wrapper(&admin, &wrapper_id);
+
+    let sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
+    let token_id = sac.address();
+    let issuer_key = match soroban_sdk::xdr::ScAddress::from(&sac.issuer().address()) {
+        soroban_sdk::xdr::ScAddress::Account(soroban_sdk::xdr::AccountId(
+            soroban_sdk::xdr::PublicKey::PublicKeyTypeEd25519(soroban_sdk::xdr::Uint256(k)),
+        )) => BytesN::from_array(&env, &k),
+        _ => panic!("SAC issuer must be an account"),
+    };
+    w.propose_allowed_token(&admin, &token_id, &String::from_str(&env, "aaa"), &Some(issuer_key));
+    let ready_at = w.pending_allowed_token(&token_id).unwrap().ready_at;
+    env.ledger().with_mut(|l| l.sequence_number = ready_at);
+    w.execute_allowed_token(&admin, &token_id);
+
+    let light = Address::generate(&env);
+    let heavy = Address::generate(&env);
+    let expiry = env.ledger().sequence() + 10_000;
+    for u in [&light, &heavy] {
+        token::StellarAssetClient::new(&env, &token_id).mint(u, &1_000_000);
+        tw.approve(u, &wallet_id, &token_id, &500_000, &expiry, &None);
+        w.set_spend_limit(u, &token_id, &1_000_000);
+    }
+    w.add_asset(&light, &AssetInfo { code: String::from_str(&env, "XLM"), issuer: None });
+    fill_tracked_assets(&env, &w, &heavy);
+
+    let to = Address::generate(&env);
+    let measure = |u: &Address| {
+        env.budget().reset_default();
+        w.send(u, &token_id, &to, &100);
+        Cost { cpu: env.budget().cpu_instruction_cost(), mem: env.budget().memory_bytes_cost() }
+    };
+    let base = measure(&light);
+    let worst = measure(&heavy);
+    std::println!("send cost: 1 asset {base:?}, {} assets {worst:?}", GlobeWallet::MAX_ASSETS);
+
+    assert!(
+        pct(worst.cpu, base.cpu) <= TOLERANCE_PCT && pct(worst.mem, base.mem) <= TOLERANCE_PCT,
+        "send cost grows with tracked assets: {base:?} -> {worst:?}"
+    );
+    assert!(
+        worst.cpu * 100 <= TX_CPU_LIMIT * SEND_MAX_SHARE_PCT,
+        "worst-case send uses {} CPU, over {SEND_MAX_SHARE_PCT}% of the {TX_CPU_LIMIT} tx limit",
+        worst.cpu
+    );
 }

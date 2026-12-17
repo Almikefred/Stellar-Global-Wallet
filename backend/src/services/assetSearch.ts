@@ -44,6 +44,12 @@ export interface AssetSearchDeps {
   fetchAssetsPage: (params: { code: string; limit: number; cursor?: string }) => Promise<HorizonAssetRecord[]>;
   /** Horizon `/assets` for one exact CODE:ISSUER; null if Horizon has no record. */
   fetchAsset: (code: string, issuer: string) => Promise<HorizonAssetRecord | null>;
+  /**
+   * Time of the issuer account's earliest operation (its creation), or null
+   * if unknown. An asset cannot predate its issuer, so this bounds the
+   * asset's age from above (#368).
+   */
+  fetchIssuerFirstSeen: (issuer: string) => Promise<Date | null>;
   verified: VerifiedAssetRegistry;
   metadata: Pick<AssetMetadataService, "listDomainCurrencies">;
 }
@@ -54,6 +60,17 @@ export const MAX_SEARCH_LIMIT = 50;
 // Thresholds for risk assessment
 const LOW_HOLDER_THRESHOLD = 100; // Below this is "low_holders"
 const VERY_NEW_THRESHOLD_DAYS = 30; // Assets newer than this are "very_new"
+const DAY_MS = 86_400_000;
+/** Upper bound on cached issuer first-seen lookups (values never change). */
+const FIRST_SEEN_CACHE_MAX = 5_000;
+
+/** True when the asset was first seen less than VERY_NEW_THRESHOLD_DAYS ago. */
+export function isVeryNew(firstSeenAt: string | Date | null | undefined, now: Date = new Date()): boolean {
+  if (!firstSeenAt) return false;
+  const t = new Date(firstSeenAt).getTime();
+  if (!Number.isFinite(t)) return false;
+  return now.getTime() - t < VERY_NEW_THRESHOLD_DAYS * DAY_MS;
+}
 
 function horizonUnavailable(): HorizonError {
   return new HorizonError("Could not search assets on Horizon", {
@@ -82,6 +99,12 @@ function defaultDeps(): Omit<AssetSearchDeps, "metadata"> {
       } catch {
         throw horizonUnavailable();
       }
+    },
+    fetchIssuerFirstSeen: async (issuer) => {
+      // The issuer's oldest operation is the create_account that funded it.
+      const page = await horizon.operations().forAccount(issuer).order("asc").limit(1).call();
+      const first = page.records[0] as unknown as { created_at?: string } | undefined;
+      return first?.created_at ? new Date(first.created_at) : null;
     },
     verified: createVerifiedAssetRegistry(),
   };
@@ -224,9 +247,11 @@ function assessRisk(
     riskScore += 1;
   }
 
-  // Factor 5: Very new asset (placeholder - would need creation ledger)
-  // TODO: Implement age detection when Horizon provides creation ledger per asset
-  // factors.push("very_new");
+  // Factor 5: Very new asset (#368) — issuer first seen < 30 days ago.
+  if (isVeryNew(result.firstSeenAt)) {
+    factors.push("very_new");
+    riskScore += 2;
+  }
 
   // Factor 6: No home domain
   if (!result.homeDomain) {
@@ -257,6 +282,8 @@ function assessRisk(
 export class AssetSearchService {
   private readonly deps: AssetSearchDeps;
   private verifiedAssetsCache: Set<{ code: string; domain: string }> | null = null;
+  /** issuer -> first-seen ISO time (null = looked up, unknown). */
+  private readonly firstSeenCache = new Map<string, string | null>();
 
   constructor(deps: Partial<AssetSearchDeps> = {}) {
     const base = defaultDeps();
@@ -299,6 +326,31 @@ export class AssetSearchService {
     return base;
   }
 
+  /** Cached issuer first-seen lookup; failures degrade to null (no age factor). */
+  private async issuerFirstSeen(issuer: string): Promise<string | null> {
+    if (this.firstSeenCache.has(issuer)) return this.firstSeenCache.get(issuer) ?? null;
+    let value: string | null = null;
+    try {
+      const d = await this.deps.fetchIssuerFirstSeen(issuer);
+      value = d && Number.isFinite(d.getTime()) ? d.toISOString() : null;
+    } catch {
+      // Horizon hiccup: don't cache, try again on the next search.
+      return null;
+    }
+    if (this.firstSeenCache.size >= FIRST_SEEN_CACHE_MAX) {
+      const oldest = this.firstSeenCache.keys().next().value;
+      if (oldest !== undefined) this.firstSeenCache.delete(oldest);
+    }
+    this.firstSeenCache.set(issuer, value);
+    return value;
+  }
+
+  private async withFirstSeen(results: AssetSearchResult[]): Promise<AssetSearchResult[]> {
+    const issuers = [...new Set(results.map((r) => r.issuer))];
+    const seen = new Map(await Promise.all(issuers.map(async (i) => [i, await this.issuerFirstSeen(i)] as const)));
+    return results.map((r) => ({ ...r, firstSeenAt: seen.get(r.issuer) ?? null }));
+  }
+
   async searchByCode(params: { code: string; limit: number; cursor?: string }): Promise<AssetSearchPage> {
     const { code, limit, cursor } = params;
     const records = await this.deps.fetchAssetsPage({ code, limit, cursor });
@@ -313,9 +365,10 @@ export class AssetSearchService {
       }
     }
 
-    // Re-assess risk with complete set
-    const riskAssessed = results.map((r) => assessRisk(r, results, this.getVerifiedAssetsSet()));
-    const finalResults = results.map((r, i) => ({ ...r, ...riskAssessed[i] }));
+    // Re-assess risk with complete set (including issuer age, #368)
+    const aged = await this.withFirstSeen(results);
+    const riskAssessed = aged.map((r) => assessRisk(r, aged, this.getVerifiedAssetsSet()));
+    const finalResults = aged.map((r, i) => ({ ...r, ...riskAssessed[i] }));
 
     // Horizon pages are cursor-based on its own ordering, so the cursor is
     // the last *Horizon* record's token, not the last item after re-ranking.
@@ -336,9 +389,10 @@ export class AssetSearchService {
       riskFactors: [] as RiskFactor[],
     }));
 
-    // Re-assess risk with complete set
-    const riskAssessed = results.map((r) => assessRisk(r, results, this.getVerifiedAssetsSet()));
-    const finalResults = results.map((r, i) => ({ ...r, ...riskAssessed[i] }));
+    // Re-assess risk with complete set (including issuer age, #368)
+    const aged = await this.withFirstSeen(results);
+    const riskAssessed = aged.map((r) => assessRisk(r, aged, this.getVerifiedAssetsSet()));
+    const finalResults = aged.map((r, i) => ({ ...r, ...riskAssessed[i] }));
 
     return { results: rankResults(finalResults), nextCursor: null };
   }

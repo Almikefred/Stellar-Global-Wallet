@@ -446,3 +446,242 @@ fn recovery_revokes_sessions() {
     s.client.execute_recovery();
     assert_eq!(s.client.session_keys().len(), 0);
 }
+
+// ── Policy matrix (#373) ─────────────────────────────────────────────────────
+//
+// One test per documented policy combination in
+// docs/design/smart-accounts.md ("Policy model"). Names map 1:1 to rows there.
+
+fn spend_ctx(env: &Env, token: &Address, fn_name: &str, from: &Address, amount: i128) -> Context {
+    let args = match fn_name {
+        "burn" => vec![env, from.into_val(env), amount.into_val(env)],
+        "approve" => vec![
+            env,
+            from.into_val(env),
+            Address::generate(env).into_val(env),
+            amount.into_val(env),
+            1_000u32.into_val(env),
+        ],
+        _ => vec![
+            env,
+            from.into_val(env),
+            Address::generate(env).into_val(env),
+            amount.into_val(env),
+        ],
+    };
+    Context::Contract(ContractContext { contract: token.clone(), fn_name: Symbol::new(env, fn_name), args })
+}
+
+/// `__check_auth` with signatures exactly in the given order (no sorting).
+fn check_raw(
+    s: &Setup,
+    sigs: &[Signature],
+    contexts: Vec<Context>,
+) -> Result<(), Result<AccError, soroban_sdk::InvokeError>> {
+    let p = payload(&s.env, 7);
+    let mut v = Vec::new(&s.env);
+    for sig in sigs {
+        v.push_back(sig.clone());
+    }
+    s.env
+        .try_invoke_contract_check_auth::<AccError>(&s.account, &p, v.into_val(&s.env), &contexts)
+}
+
+#[test]
+fn policy_root_no_limit_is_unmetered() {
+    let s = setup();
+    let token = Address::generate(&s.env);
+    assert_eq!(check(&s, &[&s.owner], vec![&s.env, transfer_ctx(&s.env, &token, &s.account, i128::MAX)]), Ok(()));
+    assert_eq!(s.client.spent_today(&token), 0);
+}
+
+#[test]
+fn policy_root_approve_and_burn_count_against_daily_limit() {
+    let s = setup();
+    let token = Address::generate(&s.env);
+    s.client.set_spend_limit(&token, &100);
+    assert_eq!(check(&s, &[&s.owner], vec![&s.env, spend_ctx(&s.env, &token, "approve", &s.account, 40)]), Ok(()));
+    assert_eq!(check(&s, &[&s.owner], vec![&s.env, spend_ctx(&s.env, &token, "burn", &s.account, 40)]), Ok(()));
+    assert_eq!(s.client.spent_today(&token), 80);
+    assert_eq!(
+        check(&s, &[&s.owner], vec![&s.env, spend_ctx(&s.env, &token, "burn", &s.account, 21)]),
+        Err(Ok(AccError::SpendLimitExceeded))
+    );
+}
+
+#[test]
+fn policy_root_contexts_in_one_payload_are_summed() {
+    let s = setup();
+    let token = Address::generate(&s.env);
+    s.client.set_spend_limit(&token, &100);
+    let ctxs = vec![
+        &s.env,
+        transfer_ctx(&s.env, &token, &s.account, 60),
+        transfer_ctx(&s.env, &token, &s.account, 41),
+    ];
+    assert_eq!(check(&s, &[&s.owner], ctxs), Err(Ok(AccError::SpendLimitExceeded)));
+}
+
+#[test]
+fn policy_root_limits_are_per_token() {
+    let s = setup();
+    let a = Address::generate(&s.env);
+    let b = Address::generate(&s.env);
+    s.client.set_spend_limit(&a, &10);
+    let ctxs = vec![&s.env, transfer_ctx(&s.env, &a, &s.account, 10), transfer_ctx(&s.env, &b, &s.account, 1_000)];
+    assert_eq!(check(&s, &[&s.owner], ctxs), Ok(()));
+    assert_eq!(s.client.spent_today(&a), 10);
+}
+
+#[test]
+fn policy_root_negative_spend_amount_rejected() {
+    let s = setup();
+    let token = Address::generate(&s.env);
+    assert_eq!(
+        check(&s, &[&s.owner], vec![&s.env, transfer_ctx(&s.env, &token, &s.account, -1)]),
+        Err(Ok(AccError::InvalidAmount))
+    );
+}
+
+#[test]
+fn policy_multisig_signatures_sorted_and_unique() {
+    let s = setup();
+    let second = key(2);
+    s.client.add_signer(&pk(&s.env, &second));
+    s.client.set_threshold(&2);
+    let p = payload(&s.env, 7);
+    let mut sigs = [sign(&s.env, &s.owner, &p), sign(&s.env, &second, &p)];
+    sigs.sort_by(|a, b| a.public_key.cmp(&b.public_key));
+    assert_eq!(check_raw(&s, &sigs, Vec::new(&s.env)), Ok(()));
+    sigs.reverse();
+    assert_eq!(check_raw(&s, &sigs, Vec::new(&s.env)), Err(Ok(AccError::BadSignatureOrder)));
+    let dup = [sigs[0].clone(), sigs[0].clone()];
+    assert_eq!(check_raw(&s, &dup, Vec::new(&s.env)), Err(Ok(AccError::BadSignatureOrder)));
+}
+
+#[test]
+fn policy_multisig_still_bound_by_daily_limit() {
+    let s = setup();
+    let second = key(2);
+    s.client.add_signer(&pk(&s.env, &second));
+    s.client.set_threshold(&2);
+    let token = Address::generate(&s.env);
+    s.client.set_spend_limit(&token, &10);
+    assert_eq!(
+        check(&s, &[&s.owner, &second], vec![&s.env, transfer_ctx(&s.env, &token, &s.account, 11)]),
+        Err(Ok(AccError::SpendLimitExceeded))
+    );
+}
+
+#[test]
+fn policy_session_wildcard_scope_any_contract_but_account() {
+    let s = setup();
+    let token = Address::generate(&s.env);
+    let other = Address::generate(&s.env);
+    let sk = key(20);
+    let mut sess = session(&s, &sk, &token, &token, 50);
+    sess.allowed_contracts = Vec::new(&s.env);
+    sess.allowed_fns = Vec::new(&s.env);
+    s.client.add_session_key(&sess);
+    let call = Context::Contract(ContractContext {
+        contract: other.clone(),
+        fn_name: Symbol::new(&s.env, "swap"),
+        args: Vec::new(&s.env),
+    });
+    assert_eq!(check(&s, &[&sk], vec![&s.env, call]), Ok(()));
+}
+
+#[test]
+fn policy_session_uncapped_token_cannot_move() {
+    let s = setup();
+    let token = Address::generate(&s.env);
+    let other_token = Address::generate(&s.env);
+    let sk = key(20);
+    let mut sess = session(&s, &sk, &token, &token, 50);
+    sess.allowed_contracts = Vec::new(&s.env);
+    s.client.add_session_key(&sess);
+    assert_eq!(
+        check(&s, &[&sk], vec![&s.env, transfer_ctx(&s.env, &other_token, &s.account, 1)]),
+        Err(Ok(AccError::SessionCapExceeded))
+    );
+}
+
+#[test]
+fn policy_session_signature_must_be_alone() {
+    let s = setup();
+    let token = Address::generate(&s.env);
+    let sk = key(20);
+    s.client.add_session_key(&session(&s, &sk, &token, &token, 50));
+    let p = payload(&s.env, 7);
+    let sigs = [sign(&s.env, &sk, &p), sign(&s.env, &s.owner, &p)];
+    assert_eq!(
+        check_raw(&s, &sigs, vec![&s.env, transfer_ctx(&s.env, &token, &s.account, 1)]),
+        Err(Ok(AccError::SessionMixedSignatures))
+    );
+}
+
+#[test]
+fn policy_session_cap_is_lifetime_not_daily() {
+    let s = setup();
+    let token = Address::generate(&s.env);
+    let sk = key(20);
+    let mut sess = session(&s, &sk, &token, &token, 50);
+    sess.expires_at = s.env.ledger().timestamp() + 3 * DAY;
+    s.client.add_session_key(&sess);
+    assert_eq!(check(&s, &[&sk], vec![&s.env, transfer_ctx(&s.env, &token, &s.account, 50)]), Ok(()));
+    s.env.ledger().with_mut(|l| l.timestamp += DAY);
+    assert_eq!(
+        check(&s, &[&sk], vec![&s.env, transfer_ctx(&s.env, &token, &s.account, 1)]),
+        Err(Ok(AccError::SessionCapExceeded))
+    );
+}
+
+// ── Resource budget (#373) ───────────────────────────────────────────────────
+
+/// Soroban per-transaction CPU instruction limit.
+const TX_CPU_LIMIT: u64 = 100_000_000;
+
+/// Measures `__check_auth` CPU/memory for the heaviest documented shapes and
+/// asserts each stays under 10% of the per-transaction CPU limit. Numbers are
+/// printed (`cargo test -- --nocapture`) and recorded in the design doc.
+#[test]
+fn check_auth_resource_budget() {
+    let s = setup();
+    let token = Address::generate(&s.env);
+    s.client.set_spend_limit(&token, &1_000_000);
+
+    let measure = |label: &str, signers: &[&SigningKey], ctxs: Vec<Context>| {
+        s.env.budget().reset_default();
+        assert_eq!(check(&s, signers, ctxs), Ok(()), "{label}");
+        let cpu = s.env.budget().cpu_instruction_cost();
+        let mem = s.env.budget().memory_bytes_cost();
+        std::println!("check_auth budget [{label}]: cpu={cpu} mem={mem}");
+        assert!(cpu * 10 <= TX_CPU_LIMIT, "{label}: {cpu} CPU exceeds 10% of tx limit");
+        cpu
+    };
+
+    let one = measure("root 1-of-1, 1 transfer", &[&s.owner], vec![&s.env, transfer_ctx(&s.env, &token, &s.account, 1)]);
+
+    let k2 = key(2);
+    let k3 = key(3);
+    s.client.add_signer(&pk(&s.env, &k2));
+    s.client.add_signer(&pk(&s.env, &k3));
+    s.client.set_threshold(&3);
+    let mut ctxs = Vec::new(&s.env);
+    for _ in 0..4 {
+        ctxs.push_back(transfer_ctx(&s.env, &token, &s.account, 1));
+    }
+    let three = measure("root 3-of-3, 4 transfers", &[&s.owner, &k2, &k3], ctxs);
+    assert!(three > one, "multisig must cost more than single-signer");
+
+    let sk = key(20);
+    let mut sess = session(&s, &sk, &token, &token, 1_000);
+    sess.allowed_contracts = Vec::new(&s.env);
+    sess.allowed_fns = Vec::new(&s.env);
+    s.client.add_session_key(&sess);
+    let mut ctxs = Vec::new(&s.env);
+    for _ in 0..4 {
+        ctxs.push_back(transfer_ctx(&s.env, &token, &s.account, 1));
+    }
+    measure("session key, 4 transfers", &[&sk], ctxs);
+}

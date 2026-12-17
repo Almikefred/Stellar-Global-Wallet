@@ -76,3 +76,25 @@ groups:
         annotations:
           summary: "Activity feed indexer is lagging behind Stellar ledger tip"
           description: "Activity feed indexer is {{ $value }} ledgers behind current ledger tip (threshold: 20 ledgers)."
+
+      # Indexer poll errors (#367): polls keep failing
+      - alert: ActivityFeedIndexerPollErrors
+        expr: increase(activity_feed_indexer_poll_errors_total[10m]) > 5
+        for: 5m
+        labels:
+          severity: ticket
+          tier: warning
+        annotations:
+          summary: "Activity feed indexer polls are failing"
+          description: "{{ $value }} activity feed indexer polls failed in the last 10 minutes."
+
+      # Indexer stalled (#367): no successful poll for 5 minutes
+      - alert: ActivityFeedIndexerStalled
+        expr: time() - activity_feed_indexer_last_success_timestamp_seconds > 300
+        for: 2m
+        labels:
+          severity: page
+          tier: critical
+        annotations:
+          summary: "Activity feed indexer has stopped making progress"
+          description: "No successful activity feed indexer poll for {{ $value }} seconds."

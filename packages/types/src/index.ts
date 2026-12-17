@@ -132,6 +132,11 @@ export interface AssetSearchResult {
   riskLevel: RiskLevel;
   /** Why the asset received its risk level (new in #123). */
   riskFactors: RiskFactor[];
+  /**
+   * ISO time of the issuer's earliest operation on the network, an upper
+   * bound on the asset's age (#368). Null/absent when it could not be looked up.
+   */
+  firstSeenAt?: string | null;
 }
 
 export interface AssetSearchPage {

@@ -186,6 +186,33 @@ export const metrics = {
   indexerCurrentLedger: register(
     new Gauge("activity_feed_indexer_current_ledger", "Activity feed indexer highest indexed ledger")
   ),
+  /** #367 — Contract events committed by the activity feed indexer. */
+  indexerEventsTotal: register(
+    new Counter("activity_feed_indexer_events_total", "Contract events committed by the activity feed indexer")
+  ),
+  /** #367 — Events per second over the most recent poll. */
+  indexerEventsPerSecond: register(
+    new Gauge("activity_feed_indexer_events_per_second", "Activity feed indexer throughput over the last poll")
+  ),
+  /** #367 — Failed indexer polls. */
+  indexerPollErrors: register(
+    new Counter("activity_feed_indexer_poll_errors_total", "Activity feed indexer polls that threw")
+  ),
+  /** #367 — Indexer poll duration. */
+  indexerPollDurationMs: register(
+    new Histogram(
+      "activity_feed_indexer_poll_duration_ms",
+      "Milliseconds spent per activity feed indexer poll",
+      [10, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000]
+    )
+  ),
+  /** #367 — Unix time (seconds) of the last successful poll; drives the stalled alert. */
+  indexerLastSuccessTimestamp: register(
+    new Gauge(
+      "activity_feed_indexer_last_success_timestamp_seconds",
+      "Unix time of the last successful activity feed indexer poll"
+    )
+  ),
   /** #124 — Push notification delivery attempts, by platform and outcome. */
   pushAttempts: register(
     new Counter("push_attempts_total", "Push notification attempts by platform and outcome")

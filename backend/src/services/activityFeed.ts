@@ -796,7 +796,7 @@ const EVENTS_PAGE_LIMIT = 1000;
 async function fetchAndProcessEvents(
   contractId: string,
   server: StellarSdk.rpc.Server
-): Promise<{ lastEventId: string; lastLedger: number }> {
+): Promise<{ lastEventId: string; lastLedger: number; eventsProcessed: number }> {
   const cursor = await getCursor(contractId);
   const startLedger = Math.max(1, cursor.lastLedger);
 
@@ -816,7 +816,7 @@ async function fetchAndProcessEvents(
   if (events.length === 0) {
     // No new events - just update the cursor to latest
     await updateCursor(contractId, cursor.lastEventId, res.latestLedger);
-    return { lastEventId: cursor.lastEventId, lastLedger: res.latestLedger };
+    return { lastEventId: cursor.lastEventId, lastLedger: res.latestLedger, eventsProcessed: 0 };
   }
 
   // Check for retention gap
@@ -843,7 +843,84 @@ async function fetchAndProcessEvents(
   return {
     lastEventId: lastEvent.id,
     lastLedger: nextLedger,
+    eventsProcessed: events.length,
   };
+}
+
+/** Snapshot of the indexer's poll-loop state (#367), per contract. */
+export interface IndexerPollMetrics {
+  contractId: string;
+  lastProcessedLedger: number | null;
+  chainTipLedger: number | null;
+  lagLedgers: number | null;
+  eventsProcessedTotal: number;
+  eventsPerSecond: number;
+  pollErrorsTotal: number;
+  lagAlertsTotal: number;
+  lastPollDurationMs: number | null;
+  lastSuccessAt: string | null;
+  lastError: string | null;
+}
+
+const indexerState = new Map<string, IndexerPollMetrics>();
+
+function stateFor(contractId: string): IndexerPollMetrics {
+  let s = indexerState.get(contractId);
+  if (!s) {
+    s = {
+      contractId,
+      lastProcessedLedger: null,
+      chainTipLedger: null,
+      lagLedgers: null,
+      eventsProcessedTotal: 0,
+      eventsPerSecond: 0,
+      pollErrorsTotal: 0,
+      lagAlertsTotal: 0,
+      lastPollDurationMs: null,
+      lastSuccessAt: null,
+      lastError: null,
+    };
+    indexerState.set(contractId, s);
+  }
+  return s;
+}
+
+/** Records a successful poll in the metrics registry (exposed at /metrics). */
+export function recordIndexerPoll(
+  contractId: string,
+  poll: { lastLedger: number; tipLedger: number; eventsProcessed: number; durationMs: number; now?: Date }
+): IndexerPollMetrics {
+  const labels = { contract: contractId };
+  const lag = Math.max(0, poll.tipLedger - poll.lastLedger);
+  const eps = poll.durationMs > 0 ? (poll.eventsProcessed * 1000) / poll.durationMs : 0;
+  const now = poll.now ?? new Date();
+
+  metrics.indexerLagLedgers.set(lag, labels);
+  metrics.indexerCurrentLedger.set(poll.lastLedger, labels);
+  metrics.indexerEventsTotal.inc(labels, poll.eventsProcessed);
+  metrics.indexerEventsPerSecond.set(eps, labels);
+  metrics.indexerPollDurationMs.observe(poll.durationMs, labels);
+  metrics.indexerLastSuccessTimestamp.set(Math.floor(now.getTime() / 1000), labels);
+
+  const s = stateFor(contractId);
+  s.lastProcessedLedger = poll.lastLedger;
+  s.chainTipLedger = poll.tipLedger;
+  s.lagLedgers = lag;
+  s.eventsProcessedTotal += poll.eventsProcessed;
+  s.eventsPerSecond = eps;
+  s.lastPollDurationMs = poll.durationMs;
+  s.lastSuccessAt = now.toISOString();
+  s.lastError = null;
+  return { ...s };
+}
+
+/** Records a failed poll in the metrics registry. */
+export function recordIndexerError(contractId: string, err: unknown): IndexerPollMetrics {
+  metrics.indexerPollErrors.inc({ contract: contractId });
+  const s = stateFor(contractId);
+  s.pollErrorsTotal += 1;
+  s.lastError = err instanceof Error ? err.message : String(err);
+  return { ...s };
 }
 
 /**
@@ -863,11 +940,6 @@ export async function startActivityFeedIndexer(stellar: StellarService): Promise
 
   let isRunning = true;
 
-  // Metrics counters
-  let eventsProcessedTotal = 0;
-  let lagAlertsTotal = 0;
-  let lastPollMs = 0;
-
   const pollLoop = async () => {
     if (!isRunning) return;
 
@@ -875,19 +947,20 @@ export async function startActivityFeedIndexer(stellar: StellarService): Promise
 
     try {
       const result = await fetchAndProcessEvents(contractId, server);
+      const currentLedger = await server.getLatestLedger();
       const duration = Date.now() - startTime;
 
-      // Update metrics
-      const currentLedger = await server.getLatestLedger();
-      const gap = currentLedger.sequence - result.lastLedger;
-      metrics.indexerLagLedgers.set(gap, { contract: contractId });
-      metrics.indexerCurrentLedger.set(result.lastLedger, { contract: contractId });
+      const snap = recordIndexerPoll(contractId, {
+        lastLedger: result.lastLedger,
+        tipLedger: currentLedger.sequence,
+        eventsProcessed: result.eventsProcessed,
+        durationMs: duration,
+      });
+      const gap = snap.lagLedgers ?? 0;
 
-      // Log lag metrics
       console.log(
-        `[activity-feed] metrics for ${contractId}: last_ledger=${result.lastLedger}, current=${currentLedger.sequence}, gap=${gap}, duration=${duration}ms`
+        `[activity-feed] metrics for ${contractId}: last_ledger=${result.lastLedger}, current=${currentLedger.sequence}, gap=${gap}, events=${result.eventsProcessed}, duration=${duration}ms`
       );
-      lastPollMs = duration;
 
       // Check lag and alert if needed
       if (gap > LAG_ALERT_THRESHOLD) {
@@ -897,15 +970,12 @@ export async function startActivityFeedIndexer(stellar: StellarService): Promise
             `[activity-feed] lag alert for ${contractId}: ${gap} ledgers behind`
           );
           lagAlertCooldown.add(key);
-          lagAlertsTotal++;
+          stateFor(contractId).lagAlertsTotal++;
           setTimeout(() => lagAlertCooldown.delete(key), pollInterval * 2);
         }
       }
-
-      console.log(
-        `[activity-feed] poll complete for ${contractId}: last_ledger = ${result.lastLedger}`
-      );
     } catch (err) {
+      recordIndexerError(contractId, err);
       console.error(
         `[activity-feed] poll error for ${contractId}, retrying in ${pollInterval}ms`,
         (err as Error).message
@@ -916,15 +986,6 @@ export async function startActivityFeedIndexer(stellar: StellarService): Promise
       setTimeout(pollLoop, pollInterval);
     }
   };
-
-  // Expose metrics for monitoring
-  const getMetrics = () => ({
-    contractId,
-    eventsProcessedTotal,
-    lagAlertsTotal,
-    lastPollIntervalMs: pollInterval,
-    lastPollDurationMs: lastPollMs,
-  });
 
   // Start the poll loop
   setTimeout(pollLoop, pollInterval);
@@ -938,15 +999,19 @@ export async function startActivityFeedIndexer(stellar: StellarService): Promise
 }
 
 /**
- * Gets the current activity feed metrics for monitoring.
+ * Gets the current activity feed indexer metrics for monitoring (#367).
+ * The same values are exported in Prometheus format at /metrics.
  */
-export function getActivityFeedMetrics(): { contractId: string | null } & Record<string, unknown> {
-  // Metrics are tracked internally in the poll loop
-  // This is a placeholder that would need to be enhanced if metrics
-  // need to be exposed across module boundaries
-  return {
-    contractId: config.GLOBE_WALLET_CONTRACT_ID ?? null,
-  };
+export function getActivityFeedMetrics(): { contractId: string | null } & Partial<IndexerPollMetrics> {
+  const contractId = config.GLOBE_WALLET_CONTRACT_ID ?? null;
+  if (!contractId) return { contractId };
+  const s = indexerState.get(contractId);
+  return s ? { ...s } : { contractId };
+}
+
+/** Test helper: clear indexer poll state. */
+export function resetActivityFeedMetrics(): void {
+  indexerState.clear();
 }
 
 /**
