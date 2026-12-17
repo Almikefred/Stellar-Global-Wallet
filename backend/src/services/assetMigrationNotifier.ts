@@ -8,7 +8,13 @@
  *   value  = (user: Address, asset_code: String, limit: i128)
  *
  * `recoveryNotifier` already polls this contract's events, so it passes these
- * on to `notifyAssetUntracked`. Dedup happens there, before this is called.
+ * on to `notifyAssetUntracked`.
+ *
+ * Idempotency (#410): the poller's event-id dedup only lives 48 hours, but
+ * Soroban RPC keeps events for about 7 days, so a restart that rewinds the
+ * cursor could push the same notice again. Before sending we claim a record
+ * keyed by contract + event id that outlives RPC retention. If the push
+ * throws, the record is released so the next attempt can still deliver.
  *
  * Cache invalidation: after processing asset untracking events, bust the
  * contract cache so subsequent reads reflect the new on-chain state.
@@ -18,6 +24,46 @@ import { getDevicesForAccounts } from "./deviceRegistry";
 import { sendPushToAll } from "./pushSender";
 import { tNotification } from "./i18nHelper";
 import { bustContractCache } from "./sorobanCache";
+import { createClient } from "redis";
+import { config } from "../config";
+
+/** Longer than Soroban RPC event retention, so a replay can never re-notify. */
+export const NOTIFIED_TTL_SECONDS = 30 * 24 * 60 * 60;
+
+/** Where "already notified" records live; Redis in production, fake in tests. */
+export interface NotifiedStore {
+  /** Returns true only for the first claim of `key`. */
+  claim(key: string, ttlSeconds: number): Promise<boolean>;
+  release(key: string): Promise<void>;
+}
+
+let redis: ReturnType<typeof createClient> | undefined;
+
+async function connectedRedis() {
+  if (!redis) {
+    redis = createClient({ url: config.REDIS_URL });
+    redis.on("error", (err: Error) => console.error("[asset-migration-notifier] redis error", err.message));
+  }
+  if (!redis.isOpen) await redis.connect();
+  return redis;
+}
+
+const redisNotifiedStore: NotifiedStore = {
+  async claim(key, ttlSeconds) {
+    const client = await connectedRedis();
+    return (await client.set(key, "1", { NX: true, EX: ttlSeconds })) === "OK";
+  },
+  async release(key) {
+    const client = await connectedRedis();
+    await client.del(key);
+  },
+};
+
+let store: NotifiedStore = redisNotifiedStore;
+
+export function notifiedKey(contractId: string, eventId: string): string {
+  return `orbit-wal:${config.STELLAR_NETWORK}:asset-untracked-notified:${contractId}:${eventId}`;
+}
 
 export interface AssetUntrackedEvent {
   user: string;
@@ -74,19 +120,28 @@ export async function notifyAssetUntracked(
   }
   const devices = await getDevicesForAccounts([parsed.user]);
   if (devices.length === 0) return 0;
+
+  const key = notifiedKey(meta.contractId, meta.eventId);
+  if (!(await store.claim(key, NOTIFIED_TTL_SECONDS))) return 0;
+
   const locale = devices[0]?.locale ?? "en";
   const limited = parsed.limit !== "0";
   const bodyKey = limited ? "migration.asset_untracked.body_limited" : "migration.asset_untracked.body";
-  await sendPushToAll(devices, {
-    title: tNotification("migration.asset_untracked.title", locale),
-    body: tNotification(bodyKey, locale, { asset: parsed.assetCode }),
-    data: {
-      eventId: meta.eventId,
-      contractId: meta.contractId,
-      assetCode: parsed.assetCode,
-      limit: parsed.limit,
-    },
-  });
+  try {
+    await sendPushToAll(devices, {
+      title: tNotification("migration.asset_untracked.title", locale),
+      body: tNotification(bodyKey, locale, { asset: parsed.assetCode }),
+      data: {
+        eventId: meta.eventId,
+        contractId: meta.contractId,
+        assetCode: parsed.assetCode,
+        limit: parsed.limit,
+      },
+    });
+  } catch (err) {
+    await store.release(key);
+    throw err;
+  }
 
   // Cache invalidation: bust the contract cache when detecting state-mutating
   // migration events so subsequent reads reflect the new on-chain state.
@@ -99,3 +154,10 @@ export async function notifyAssetUntracked(
 
   return devices.length;
 }
+
+/** Test-only seam: swap the idempotency store (pass undefined to restore Redis). */
+export const __testing = {
+  setStore(next: NotifiedStore | undefined): void {
+    store = next ?? redisNotifiedStore;
+  },
+};
