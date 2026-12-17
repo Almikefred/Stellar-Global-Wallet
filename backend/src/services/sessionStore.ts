@@ -29,10 +29,22 @@ export interface RefreshTokenRecord {
 
 const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
 const REVOCATION_CACHE_TTL_MS = 1000; // 1-second in-memory cache
+const LISTENER_RETRY_MS = 30_000; // back off re-subscribing so requests don't pay for it
+
+/**
+ * Cross-instance revocation (#406). Each instance caches revocation status for
+ * up to REVOCATION_CACHE_TTL_MS. `revokeSession` also publishes the session id
+ * here, and every instance subscribed to the channel marks it revoked in its
+ * cache at once. If Redis pub/sub is unavailable, the 1s TTL is the upper bound
+ * on how long a revoked session can still pass on another instance.
+ */
+export const SESSION_REVOKED_CHANNEL = "orbit-wal:session-revoked";
 
 export class SessionStore {
   private client?: RedisClientType;
   private revocationCache = new Map<string, { revoked: boolean; cachedAt: number }>();
+  private revocationListener?: Promise<void>;
+  private listenerFailedAt = 0;
 
   constructor(private readonly redisUrl: string = config.REDIS_URL) {}
 
@@ -118,6 +130,7 @@ export class SessionStore {
    * "Revocation checked on every request; revoked session rejected on all instances within 1s."
    */
   async isSessionRevoked(sub: string, sessionId: string): Promise<boolean> {
+    await this.ensureRevocationListener();
     const now = Date.now();
     const cached = this.revocationCache.get(sessionId);
     if (cached && now - cached.cachedAt < REVOCATION_CACHE_TTL_MS) {
@@ -149,7 +162,37 @@ export class SessionStore {
     await client.sRem(this.accountSessionsKey(sub), sessionId);
 
     this.revocationCache.set(sessionId, { revoked: true, cachedAt: Date.now() });
+    try {
+      await client.publish(SESSION_REVOKED_CHANNEL, sessionId);
+    } catch (err) {
+      // Other instances still pick it up once their 1s cache entry expires.
+      console.warn("[session-store] revocation publish failed:", (err as Error).message);
+    }
     return true;
+  }
+
+  /**
+   * Subscribes once per instance to revocations published by any instance.
+   * On failure it logs, falls back to the TTL, and retries after LISTENER_RETRY_MS.
+   */
+  async ensureRevocationListener(): Promise<void> {
+    if (!this.revocationListener && Date.now() - this.listenerFailedAt >= LISTENER_RETRY_MS) {
+      this.revocationListener = (async () => {
+        const subscriber = (await this.getClient()).duplicate();
+        subscriber.on("error", (err: Error) => {
+          console.error("[session-store] Redis subscriber error:", err.message);
+        });
+        await subscriber.connect();
+        await subscriber.subscribe(SESSION_REVOKED_CHANNEL, (sessionId: string) => {
+          this.revocationCache.set(sessionId, { revoked: true, cachedAt: Date.now() });
+        });
+      })().catch((err: Error) => {
+        console.warn("[session-store] revocation listener unavailable:", err.message);
+        this.revocationListener = undefined;
+        this.listenerFailedAt = Date.now();
+      });
+    }
+    await this.revocationListener;
   }
 
   /**
