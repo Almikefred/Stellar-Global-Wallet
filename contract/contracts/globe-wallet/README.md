@@ -64,3 +64,14 @@ cargo test --workspace
 - Every privileged path (cancel, execute) has a negative test covering
   unauthorized callers.
 - Resource usage is measured before and after changes to the transfer flow.
+
+## Error-code snapshots
+
+Two snapshot files pin the contract's error surface for clients:
+
+- `error-codes.snapshot.json` — the frozen `WalletError` name → code numbers
+  (checked by `test_error_discriminants_match_snapshot`).
+- `function-errors.snapshot.json` — which errors each public function can
+  return (issue #374, checked by `tests/error_map.rs`). Any change fails
+  `cargo test`; after reviewing, regenerate with
+  `UPDATE_ERROR_MAP=1 cargo test -p globe-wallet --test error_map`.

@@ -3,7 +3,8 @@
  *
  * Supports two platforms:
  *   - "expo"  — Expo Push Notification API (no SDK needed; plain HTTPS POST)
- *   - "web"   — Web Push (VAPID); token is a JSON-serialised PushSubscription
+ *   - "web"   — Web Push (VAPID + aes128gcm via `web-push`); token is a
+ *               JSON-serialised PushSubscription
  *
  * Features:
  *   - Minimal payloads: title+body only, no optional fields
@@ -23,6 +24,7 @@
  */
 
 import https from "https";
+import webpush from "web-push";
 import { Device } from "./deviceRegistry";
 import { pool } from "../db";
 import { metrics } from "./metrics";
@@ -121,6 +123,7 @@ export async function sendPushToAll(
  * Returns true for DeviceNotRegistered, TokenExpired, etc.
  */
 function isInvalidTokenError(err: Error): boolean {
+  if (err instanceof InvalidSubscriptionError) return true;
   const msg = err.message.toLowerCase();
   return (
     msg.includes("device not registered") ||
@@ -130,7 +133,8 @@ function isInvalidTokenError(err: Error): boolean {
     msg.includes("400") ||
     msg.includes("401") ||
     msg.includes("403") ||
-    msg.includes("404")
+    msg.includes("404") ||
+    msg.includes("410")
   );
 }
 
@@ -313,29 +317,96 @@ function isInvalidExpoReceipt(receipt: Record<string, unknown>): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Web Push (VAPID — minimal implementation without external dependencies)
-// The subscription object stored in the DB is a JSON-serialised
-// PushSubscription: { endpoint, keys: { p256dh, auth } }.
-// A full VAPID implementation requires generating an ECDH shared secret;
-// for now we post a plaintext notification to the endpoint and log a note
-// that full VAPID signing requires the `web-push` npm package or equivalent.
+// Web Push (#362) — VAPID-signed (RFC 8292), aes128gcm-encrypted (RFC 8291)
+// via the `web-push` package. The subscription stored in the DB is a
+// JSON-serialised PushSubscription: { endpoint, keys: { p256dh, auth } }.
 // ---------------------------------------------------------------------------
 
-async function sendWebPush(subscriptionJson: string, message: PushMessage): Promise<void> {
-  try {
-    const sub = JSON.parse(subscriptionJson) as {
-      endpoint: string;
-      keys?: { p256dh: string; auth: string };
-    };
+export interface VapidConfig {
+  subject: string;
+  publicKey: string;
+  privateKey: string;
+}
 
-    // NOTE: A production deployment should use the `web-push` npm package for
-    // proper VAPID signing and payload encryption (RFC 8291 / RFC 8292).
-    // This lightweight path posts the notification title+body as a JSON body
-    // to the push service endpoint.  Most push services will accept this for
-    // unencrypted subscriptions (or when using application server key auth).
-    const payload = JSON.stringify({ title: message.title, body: message.body });
-    await httpsPost(sub.endpoint, payload, { "Content-Type": "application/json" });
+let vapidConfig: VapidConfig | null = null;
+
+/**
+ * Reads VAPID_SUBJECT / VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY from the
+ * environment and validates them. Call at startup so misconfiguration fails
+ * fast. Returns null when Web Push is not configured at all (all unset);
+ * throws if the configuration is partial or malformed.
+ */
+export function loadVapidConfig(env: NodeJS.ProcessEnv = process.env): VapidConfig | null {
+  const subject = env.VAPID_SUBJECT?.trim();
+  const publicKey = env.VAPID_PUBLIC_KEY?.trim();
+  const privateKey = env.VAPID_PRIVATE_KEY?.trim();
+
+  if (!subject && !publicKey && !privateKey) {
+    vapidConfig = null;
+    return null;
+  }
+  if (!subject || !publicKey || !privateKey) {
+    throw new Error(
+      "Web Push misconfigured: VAPID_SUBJECT, VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY must all be set"
+    );
+  }
+  if (!/^(mailto:|https:\/\/)/.test(subject)) {
+    throw new Error("VAPID_SUBJECT must be a mailto: or https: URL");
+  }
+  // web-push validates key encoding/length (65-byte public, 32-byte private,
+  // URL-safe base64) and throws a descriptive error on bad input.
+  webpush.setVapidDetails(subject, publicKey, privateKey);
+  vapidConfig = { subject, publicKey, privateKey };
+  return vapidConfig;
+}
+
+function requireVapidConfig(): VapidConfig {
+  if (vapidConfig) return vapidConfig;
+  const loaded = loadVapidConfig();
+  if (!loaded) {
+    throw new Error("Web Push is not configured (VAPID_* environment variables unset)");
+  }
+  return loaded;
+}
+
+/** Error raised for push-service responses that mean the subscription is gone. */
+export class InvalidSubscriptionError extends Error {
+  constructor(public readonly statusCode: number) {
+    super(`unregistered subscription (HTTP ${statusCode} from push endpoint)`);
+    this.name = "InvalidSubscriptionError";
+  }
+}
+
+async function sendWebPush(subscriptionJson: string, message: PushMessage): Promise<void> {
+  let sub: { endpoint: string; keys?: { p256dh: string; auth: string } };
+  try {
+    sub = JSON.parse(subscriptionJson);
+  } catch {
+    throw new Error("WebPush delivery failed: invalid token (subscription is not JSON)");
+  }
+  if (!sub?.endpoint || !sub.keys?.p256dh || !sub.keys?.auth) {
+    throw new Error("WebPush delivery failed: invalid token (missing endpoint or keys)");
+  }
+
+  const vapid = requireVapidConfig();
+  const payload = JSON.stringify({ title: message.title, body: message.body });
+
+  try {
+    await webpush.sendNotification(
+      { endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth } },
+      payload,
+      {
+        vapidDetails: vapid,
+        contentEncoding: "aes128gcm",
+        TTL: 60 * 60,
+      }
+    );
   } catch (err) {
+    const statusCode = (err as { statusCode?: number }).statusCode;
+    if (statusCode === 404 || statusCode === 410) {
+      metrics.pushTokensPruned.inc({ platform: "web" }, 1);
+      throw new InvalidSubscriptionError(statusCode);
+    }
     throw new Error(`WebPush delivery failed: ${(err as Error).message}`);
   }
 }
@@ -381,42 +452,6 @@ function httpsPostRaw(
   });
 }
 
-// ---------------------------------------------------------------------------
-// Thin HTTPS POST helper (avoids adding a dependency just for this)
-// ---------------------------------------------------------------------------
-
-function httpsPost(
-  url: string,
-  body: string,
-  headers: Record<string, string>
-): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const parsed = new URL(url);
-    const req = https.request(
-      {
-        hostname: parsed.hostname,
-        path: parsed.pathname + parsed.search,
-        method: "POST",
-        headers: {
-          ...headers,
-          "Content-Length": Buffer.byteLength(body),
-        },
-      },
-      (res) => {
-        // Drain the response body so the socket is released.
-        res.resume();
-        if (res.statusCode && res.statusCode >= 400) {
-          reject(new Error(`HTTP ${res.statusCode} from push endpoint`));
-        } else {
-          resolve();
-        }
-      }
-    );
-    req.on("error", reject);
-    req.write(body);
-    req.end();
-  });
-}
 /**
  * Reset rate limit state (for testing).
  */

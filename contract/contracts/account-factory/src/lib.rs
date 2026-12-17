@@ -10,7 +10,12 @@
 //! Creation is admin-gated: if anyone could deploy for any `user_id`, a
 //! squatter could claim a victim's deterministic address with their own
 //! signer. The factory also owns the per-wallet upgrade policy: an account
-//! deployed here only accepts WASM hashes listed by `is_wasm_approved`.
+//! deployed here only accepts WASM hashes listed by `is_wasm_approved`, and
+//! the factory itself refuses to deploy a WASM whose approval was revoked.
+//!
+//! The admin and initial account WASM are bound in `__constructor` (issue
+//! #364), atomically with deployment: there is no public `initialize` that a
+//! third party could front-run between deploy and setup.
 
 use smart_account::SmartAccountClient;
 use soroban_sdk::{
@@ -38,6 +43,8 @@ pub enum FactoryError {
     Unauthorized = 3,
     AccountExists = 4,
     EmptyUserId = 5,
+    /// The configured account WASM is not (or no longer) approved.
+    WasmNotApproved = 6,
 }
 
 const LEDGERS_PER_DAY: u32 = 17_280;
@@ -49,17 +56,18 @@ pub struct AccountFactory;
 
 #[contractimpl]
 impl AccountFactory {
-    pub fn initialize(env: Env, admin: Address, account_wasm: BytesN<32>) -> Result<(), FactoryError> {
-        if env.storage().instance().has(&DataKey::Admin) {
-            return Err(FactoryError::AlreadyInitialized);
-        }
+    /// Bind the admin and the initial account WASM at deploy time (#364).
+    ///
+    /// Soroban runs `__constructor` exactly once, in the same transaction
+    /// that creates the contract, so nobody can claim the admin role in a
+    /// window between deployment and initialisation.
+    pub fn __constructor(env: Env, admin: Address, account_wasm: BytesN<32>) {
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::AccountWasm, &account_wasm);
         Self::set_approved(&env, &account_wasm, true);
         Self::bump(&env);
         env.events()
             .publish((Symbol::new(&env, "factory_initialized"),), (admin, account_wasm));
-        Ok(())
     }
 
     pub fn admin(env: Env) -> Result<Address, FactoryError> {
@@ -97,6 +105,9 @@ impl AccountFactory {
             .instance()
             .get(&DataKey::AccountWasm)
             .ok_or(FactoryError::NotInitialized)?;
+        if !Self::is_wasm_approved(env.clone(), wasm.clone()) {
+            return Err(FactoryError::WasmNotApproved);
+        }
         let address = env.deployer().with_current_contract(salt).deploy(wasm);
         SmartAccountClient::new(&env, &address).init(&signer, &Some(env.current_contract_address()));
         env.storage().persistent().set(&key, &address);
@@ -163,33 +174,121 @@ impl AccountFactory {
 #[cfg(test)]
 mod test {
     use super::*;
-    use soroban_sdk::{testutils::Address as _, Bytes, BytesN, Env};
+    use soroban_sdk::{
+        testutils::{Address as _, Ledger as _},
+        Bytes, BytesN, Env, IntoVal, Val, Vec,
+    };
+
+    fn wasm(env: &Env, b: u8) -> BytesN<32> {
+        BytesN::from_array(env, &[b; 32])
+    }
 
     fn setup() -> (Env, Address, AccountFactoryClient<'static>) {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register_contract(None, AccountFactory);
-        let client = AccountFactoryClient::new(&env, &id);
         let admin = Address::generate(&env);
-        client.initialize(&admin, &BytesN::from_array(&env, &[1; 32]));
+        let id = env.register(AccountFactory, (admin.clone(), wasm(&env, 1)));
+        let client = AccountFactoryClient::new(&env, &id);
         (env, admin, client)
+    }
+
+    #[test]
+    fn constructor_binds_admin_atomically_with_deploy() {
+        let (env, admin, client) = setup();
+        assert_eq!(client.admin(), admin);
+        assert!(client.is_wasm_approved(&wasm(&env, 1)));
+    }
+
+    #[test]
+    fn no_public_initialize_to_front_run() {
+        let (env, _admin, client) = setup();
+        let attacker = Address::generate(&env);
+        let args: Vec<Val> = (attacker.clone(), wasm(&env, 3)).into_val(&env);
+        let res = env.try_invoke_contract::<(), soroban_sdk::Error>(
+            &client.address,
+            &Symbol::new(&env, "initialize"),
+            args,
+        );
+        assert!(res.is_err(), "initialize must not exist");
+        assert_ne!(client.admin(), attacker);
+    }
+
+    #[test]
+    fn constructor_cannot_be_called_again() {
+        let (env, _admin, client) = setup();
+        let attacker = Address::generate(&env);
+        let args: Vec<Val> = (attacker.clone(), wasm(&env, 3)).into_val(&env);
+        let res = env.try_invoke_contract::<(), soroban_sdk::Error>(
+            &client.address,
+            &Symbol::new(&env, "__constructor"),
+            args,
+        );
+        assert!(res.is_err(), "__constructor must only run at deployment");
+        assert_ne!(client.admin(), attacker);
     }
 
     #[test]
     fn address_is_deterministic_per_user_id() {
         let (env, _admin, client) = setup();
         let alice = Bytes::from_slice(&env, b"user-alice");
+        let alice_again = Bytes::from_slice(&env, b"user-alice");
         let bob = Bytes::from_slice(&env, b"user-bob");
-        assert_eq!(client.account_address(&alice), client.account_address(&alice));
+        assert_eq!(client.account_address(&alice), client.account_address(&alice_again));
         assert_ne!(client.account_address(&alice), client.account_address(&bob));
         assert_eq!(client.salt(&alice), env.crypto().sha256(&alice).to_bytes());
     }
 
     #[test]
+    fn address_differs_per_factory() {
+        let (env, admin, client) = setup();
+        let other_id = env.register(AccountFactory, (admin, wasm(&env, 1)));
+        let other = AccountFactoryClient::new(&env, &other_id);
+        let alice = Bytes::from_slice(&env, b"user-alice");
+        assert_ne!(client.account_address(&alice), other.account_address(&alice));
+    }
+
+    /// Parity vector with the JS SDK (#372). Computed with
+    /// `@stellar/stellar-sdk`:
+    ///
+    /// ```js
+    /// const factory = StrKey.encodeContract(Buffer.alloc(32, 7));
+    /// const preimage = xdr.HashIdPreimage.envelopeTypeContractId(
+    ///   new xdr.HashIdPreimageContractId({
+    ///     networkId: hash(Buffer.from(Networks.TESTNET)),
+    ///     contractIdPreimage: xdr.ContractIdPreimage.contractIdPreimageFromAddress(
+    ///       new xdr.ContractIdPreimageFromAddress({
+    ///         address: Address.fromString(factory).toScAddress(),
+    ///         salt: hash(Buffer.from("user-alice")),
+    ///       })),
+    ///   }));
+    /// StrKey.encodeContract(hash(preimage.toXDR()));
+    /// ```
+    #[test]
+    fn address_matches_js_sdk_vector() {
+        let env = Env::default();
+        // sha256("Test SDF Network ; September 2015")
+        env.ledger().set_network_id([
+            0xce, 0xe0, 0x30, 0x2d, 0x59, 0x84, 0x4d, 0x32, 0xbd, 0xca, 0x91, 0x5c, 0x82, 0x03,
+            0xdd, 0x44, 0xb3, 0x3f, 0xbb, 0x7e, 0xdc, 0x19, 0x05, 0x1e, 0xa3, 0x7a, 0xbe, 0xdf,
+            0x28, 0xec, 0xd4, 0x72,
+        ]);
+        let factory = Address::from_str(
+            &env,
+            "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR",
+        );
+        env.register_at(&factory, AccountFactory, (Address::generate(&env), wasm(&env, 1)));
+        let client = AccountFactoryClient::new(&env, &factory);
+        assert_eq!(
+            client.account_address(&Bytes::from_slice(&env, b"user-alice")),
+            Address::from_str(&env, "CB3SXMRCFNZKUCV75RAQLHM37GKHGO7URC3CGDSV74JBMPUX6WKWVMAJ"),
+        );
+    }
+
+    #[test]
     fn initial_wasm_is_approved_and_revocable() {
         let (env, _admin, client) = setup();
-        let w1 = BytesN::from_array(&env, &[1; 32]);
-        let w2 = BytesN::from_array(&env, &[2; 32]);
+        let w1 = wasm(&env, 1);
+        let w2 = wasm(&env, 2);
         assert!(client.is_wasm_approved(&w1));
         assert!(!client.is_wasm_approved(&w2));
         client.approve_wasm(&w2);
@@ -199,11 +298,22 @@ mod test {
     }
 
     #[test]
-    fn initialize_twice_fails() {
-        let (env, admin, client) = setup();
+    fn set_account_wasm_approves_it() {
+        let (env, _admin, client) = setup();
+        client.set_account_wasm(&wasm(&env, 4));
+        assert!(client.is_wasm_approved(&wasm(&env, 4)));
+    }
+
+    #[test]
+    fn revoked_wasm_cannot_deploy() {
+        let (env, _admin, client) = setup();
+        client.revoke_wasm(&wasm(&env, 1));
         assert_eq!(
-            client.try_initialize(&admin, &BytesN::from_array(&env, &[3; 32])),
-            Err(Ok(FactoryError::AlreadyInitialized))
+            client.try_create_account(
+                &Bytes::from_slice(&env, b"user-alice"),
+                &BytesN::from_array(&env, &[9; 32])
+            ),
+            Err(Ok(FactoryError::WasmNotApproved))
         );
     }
 
@@ -220,20 +330,27 @@ mod test {
     #[should_panic]
     fn approve_wasm_requires_admin_auth() {
         let env = Env::default();
-        let id = env.register_contract(None, AccountFactory);
+        let id = env.register(AccountFactory, (Address::generate(&env), wasm(&env, 1)));
         let client = AccountFactoryClient::new(&env, &id);
-        client.initialize(&Address::generate(&env), &BytesN::from_array(&env, &[1; 32]));
         // No mocked auth.
-        client.approve_wasm(&BytesN::from_array(&env, &[2; 32]));
+        client.approve_wasm(&wasm(&env, 2));
+    }
+
+    #[test]
+    #[should_panic]
+    fn revoke_wasm_requires_admin_auth() {
+        let env = Env::default();
+        let id = env.register(AccountFactory, (Address::generate(&env), wasm(&env, 1)));
+        let client = AccountFactoryClient::new(&env, &id);
+        client.revoke_wasm(&wasm(&env, 1));
     }
 
     #[test]
     #[should_panic]
     fn create_account_requires_admin_auth() {
         let env = Env::default();
-        let id = env.register_contract(None, AccountFactory);
+        let id = env.register(AccountFactory, (Address::generate(&env), wasm(&env, 1)));
         let client = AccountFactoryClient::new(&env, &id);
-        client.initialize(&Address::generate(&env), &BytesN::from_array(&env, &[1; 32]));
         client.create_account(&Bytes::from_slice(&env, b"u"), &BytesN::from_array(&env, &[9; 32]));
     }
 }

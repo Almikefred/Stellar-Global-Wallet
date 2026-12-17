@@ -10,6 +10,7 @@ import { StellarService } from "./services/stellar";
 import { createAccountLock } from "./services/locks/createAccountLock";
 import { startPaymentNotifier } from "./services/paymentNotifier";
 import { startRecoveryNotifier } from "./services/recoveryNotifier";
+import { loadVapidConfig } from "./services/pushSender";
 import { getVerifiedAssets } from "./services/verifiedAssets";
 import { startTtlKeeper } from "./services/ttlKeeper";
 import { startUpgradeWatcher } from "./services/upgradeWatcher";
@@ -47,6 +48,11 @@ async function main() {
   // #54 — fail fast on a malformed verified-asset list rather than on the
   // first request that needs it.
   getVerifiedAssets();
+
+  // #362 — fail fast on partial/malformed VAPID keys for Web Push.
+  if (!loadVapidConfig()) {
+    console.warn("[push-sender] VAPID_* not set; Web Push notifications are disabled");
+  }
 
   const { lock, shutdown } = await createAccountLock();
   // #194 — /wallet/submit only relays envelopes built by this API.
