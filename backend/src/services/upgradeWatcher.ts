@@ -19,6 +19,7 @@ import * as StellarSdk from "@stellar/stellar-sdk";
 import { config } from "../config";
 import { createOpsAlertSink, OpsAlertSink } from "./opsAlerts";
 import { bustContractCache } from "./sorobanCache";
+import { createRpcWasmUploadChecker, WasmUploadChecker } from "./contracts/wasmRegistry";
 
 const HISTORY_LIMIT = 20;
 const LEDGER_SECONDS = 5;
@@ -38,7 +39,17 @@ export interface UpgradeStatus {
   contractId: string | null;
   watching: boolean;
   lastCheckedLedger: number | null;
-  pending: (UpgradeEventRecord & { estimatedExecutableAt: string | null }) | null;
+  pending:
+    | (UpgradeEventRecord & {
+        estimatedExecutableAt: string | null;
+        /**
+         * Whether the proposed WASM hash is uploaded on this network (#366).
+         * `false` means `execute_upgrade` would trap; `null` means not yet
+         * checked or the RPC lookup failed.
+         */
+        wasmUploaded: boolean | null;
+      })
+    | null;
   history: UpgradeEventRecord[];
 }
 
@@ -84,6 +95,8 @@ export interface UpgradeWatcherDeps {
   contractId: string;
   fetchEvents(startLedger: number | undefined): Promise<{ events: RawEvent[]; latestLedger: number }>;
   alert: OpsAlertSink;
+  /** Optional WASM upload pre-check (#366); re-run for the pending proposal on each poll. */
+  checkWasmUploaded?: WasmUploadChecker;
 }
 
 export class UpgradeWatcher {
@@ -91,6 +104,7 @@ export class UpgradeWatcher {
   private history: UpgradeEventRecord[] = [];
   private pending: UpgradeEventRecord | null = null;
   private lastCheckedLedger: number | null = null;
+  private pendingWasmUploaded: boolean | null = null;
 
   constructor(private readonly deps: UpgradeWatcherDeps) {}
 
@@ -100,13 +114,17 @@ export class UpgradeWatcher {
     this.history = [record, ...this.history].slice(0, HISTORY_LIMIT);
     if (record.kind === "proposed") {
       this.pending = record;
+      this.pendingWasmUploaded = null;
       await this.deps.alert({
         kind: "upgrade_proposed",
         message: `Contract upgrade proposed to wasm ${record.wasmHash}, executable from ledger ${record.readyAtLedger}`,
         details: { contractId: this.deps.contractId, ...record },
       });
     } else {
-      if (this.pending && this.pending.wasmHash === record.wasmHash) this.pending = null;
+      if (this.pending && this.pending.wasmHash === record.wasmHash) {
+        this.pending = null;
+        this.pendingWasmUploaded = null;
+      }
       await this.deps.alert({
         kind: "upgrade_executed",
         message: `Contract upgraded to wasm ${record.wasmHash}`,
@@ -133,6 +151,34 @@ export class UpgradeWatcher {
       if (record) await this.handle(record);
     }
     this.lastCheckedLedger = latestLedger;
+    await this.validatePending();
+  }
+
+  /**
+   * Re-checks that the pending proposal's WASM is still on the ledger (it
+   * can be archived after proposal). Alerts once when it transitions to
+   * missing so operators can re-upload before the timelock elapses.
+   */
+  async validatePending(): Promise<void> {
+    const check = this.deps.checkWasmUploaded;
+    const pending = this.pending;
+    if (!check || !pending) return;
+    let uploaded: boolean;
+    try {
+      uploaded = await check(pending.wasmHash);
+    } catch (err) {
+      console.error("[upgrade-watcher] wasm upload check failed", (err as Error).message);
+      this.pendingWasmUploaded = null;
+      return;
+    }
+    if (!uploaded && this.pendingWasmUploaded !== false) {
+      await this.deps.alert({
+        kind: "upgrade_wasm_missing",
+        message: `Pending upgrade wasm ${pending.wasmHash} is not uploaded on this network; execute_upgrade would trap`,
+        details: { contractId: this.deps.contractId, ...pending },
+      });
+    }
+    this.pendingWasmUploaded = uploaded;
   }
 
   getStatus(): UpgradeStatus {
@@ -146,6 +192,7 @@ export class UpgradeWatcher {
                     Math.max(0, this.pending.readyAtLedger - this.lastCheckedLedger) * LEDGER_SECONDS * 1000
                 ).toISOString()
               : null,
+          wasmUploaded: this.pendingWasmUploaded,
         }
       : null;
     return {
@@ -188,6 +235,7 @@ export function startUpgradeWatcher(): () => void {
   const watcher = new UpgradeWatcher({
     contractId,
     alert: createOpsAlertSink(),
+    checkWasmUploaded: createRpcWasmUploadChecker(config.SOROBAN_RPC_URL),
     fetchEvents: async (startLedger) => {
       const from = startLedger ?? Math.max(1, (await server.getLatestLedger()).sequence - 17_280 * 6);
       const res = await server.getEvents({

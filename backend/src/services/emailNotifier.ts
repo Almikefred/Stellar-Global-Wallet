@@ -9,7 +9,8 @@
  * ────────────────────
  * The active provider is selected via config.EMAIL_PROVIDER:
  *   "resend"   — Resend API (recommended; set RESEND_API_KEY)
- *   "ses"      — AWS SES v2 HTTP API (set AWS_SES_* vars)
+ *   "ses"      — AWS SES v2 HTTP API, SigV4-signed (AWS_ACCESS_KEY_ID /
+ *                AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN, or AWS_SES_*)
  *   "console"  — Logs to stdout; safe default for dev/test
  *
  * Deduplication
@@ -23,6 +24,7 @@
  * (packages/i18n/notifications/en.json) — no hard-coded English strings.
  */
 
+import { createHash, createHmac } from "crypto";
 import { createClient } from "redis";
 import { config } from "../config";
 import { tNotification } from "./i18nHelper";
@@ -87,30 +89,149 @@ class ResendEmailProvider implements EmailProvider {
   }
 }
 
-/** AWS SES v2 provider via the HTTP API. */
-class SesEmailProvider implements EmailProvider {
+/** Error raised when SES rejects a SendEmail request. */
+export class SesSendError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly detail: string,
+  ) {
+    super(`SES API error ${status}`);
+    this.name = "SesSendError";
+  }
+}
+
+export interface AwsCredentials {
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken?: string;
+}
+
+function sha256Hex(data: string): string {
+  return createHash("sha256").update(data, "utf8").digest("hex");
+}
+
+function hmac(key: Buffer | string, data: string): Buffer {
+  return createHmac("sha256", key).update(data, "utf8").digest();
+}
+
+/**
+ * Build AWS Signature Version 4 headers for a request.
+ * The secret access key is only ever used as HMAC key material; it is never
+ * placed in any header, URL or log line.
+ */
+export function signSigV4(opts: {
+  method: string;
+  url: string;
+  region: string;
+  service: string;
+  body: string;
+  credentials: AwsCredentials;
+  headers?: Record<string, string>;
+  now?: Date;
+}): Record<string, string> {
+  const u = new URL(opts.url);
+  const now = opts.now ?? new Date();
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
+  const dateStamp = amzDate.slice(0, 8);
+  const payloadHash = sha256Hex(opts.body);
+
+  const headers: Record<string, string> = {
+    ...(opts.headers ?? {}),
+    host: u.host,
+    "x-amz-date": amzDate,
+    "x-amz-content-sha256": payloadHash,
+  };
+  if (opts.credentials.sessionToken) {
+    headers["x-amz-security-token"] = opts.credentials.sessionToken;
+  }
+
+  const lower = Object.entries(headers)
+    .map(([k, v]) => [k.toLowerCase(), String(v).trim().replace(/\s+/g, " ")] as const)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const canonicalHeaders = lower.map(([k, v]) => `${k}:${v}\n`).join("");
+  const signedHeaders = lower.map(([k]) => k).join(";");
+
+  const query = [...u.searchParams.entries()]
+    .map(([k, v]) => [encodeURIComponent(k), encodeURIComponent(v)])
+    .sort(([a, av], [b, bv]) => (a === b ? (av < bv ? -1 : 1) : a < b ? -1 : 1))
+    .map(([k, v]) => `${k}=${v}`)
+    .join("&");
+  const canonicalPath = u.pathname
+    .split("/")
+    .map((seg) => encodeURIComponent(decodeURIComponent(seg)))
+    .join("/");
+
+  const canonicalRequest = [
+    opts.method.toUpperCase(),
+    canonicalPath || "/",
+    query,
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash,
+  ].join("\n");
+
+  const scope = `${dateStamp}/${opts.region}/${opts.service}/aws4_request`;
+  const stringToSign = [
+    "AWS4-HMAC-SHA256",
+    amzDate,
+    scope,
+    sha256Hex(canonicalRequest),
+  ].join("\n");
+
+  const kDate = hmac(`AWS4${opts.credentials.secretAccessKey}`, dateStamp);
+  const kRegion = hmac(kDate, opts.region);
+  const kService = hmac(kRegion, opts.service);
+  const kSigning = hmac(kService, "aws4_request");
+  const signature = createHmac("sha256", kSigning)
+    .update(stringToSign, "utf8")
+    .digest("hex");
+
+  const { host: _host, ...rest } = headers;
+  return {
+    ...rest,
+    Authorization: `AWS4-HMAC-SHA256 Credential=${opts.credentials.accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
+  };
+}
+
+/**
+ * Resolve SES credentials. Prefers the standard AWS environment variables
+ * (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN, as injected
+ * by IAM roles for ECS/Lambda/IRSA) and falls back to the legacy
+ * AWS_SES_* variables.
+ */
+export function resolveSesCredentials(
+  env: NodeJS.ProcessEnv = process.env,
+): AwsCredentials {
+  const accessKeyId = env.AWS_ACCESS_KEY_ID || env.AWS_SES_ACCESS_KEY_ID || "";
+  const secretAccessKey =
+    env.AWS_SECRET_ACCESS_KEY || env.AWS_SES_SECRET_ACCESS_KEY || "";
+  const sessionToken = env.AWS_SESSION_TOKEN || undefined;
+  return { accessKeyId, secretAccessKey, sessionToken };
+}
+
+/** AWS SES v2 provider via the HTTP API, signed with SigV4. */
+export class SesEmailProvider implements EmailProvider {
   private readonly region: string;
   private readonly from: string;
-  private readonly accessKeyId: string;
-  private readonly secretAccessKey: string;
+  private readonly credentials: AwsCredentials;
+  private readonly fetchImpl: typeof fetch;
 
   constructor(opts: {
     region: string;
     from: string;
-    accessKeyId: string;
-    secretAccessKey: string;
+    credentials: AwsCredentials;
+    fetchImpl?: typeof fetch;
   }) {
     this.region = opts.region;
     this.from = opts.from;
-    this.accessKeyId = opts.accessKeyId;
-    this.secretAccessKey = opts.secretAccessKey;
+    this.credentials = opts.credentials;
+    this.fetchImpl = opts.fetchImpl ?? fetch;
   }
 
   async send(message: EmailMessage): Promise<void> {
-    // AWS SES SendEmail v2 via plain fetch — avoids @aws-sdk dependency.
-    // Request signing (SigV4) is required; this is a minimal implementation.
-    // Production deployments should use @aws-sdk/client-sesv2 or an
-    // IAM-aware proxy instead of embedding credentials here.
+    if (!this.credentials.accessKeyId || !this.credentials.secretAccessKey) {
+      throw new Error("SES credentials are not configured");
+    }
     const url = `https://email.${this.region}.amazonaws.com/v2/email/outbound-emails`;
     const body = JSON.stringify({
       FromEmailAddress: this.from,
@@ -123,20 +244,21 @@ class SesEmailProvider implements EmailProvider {
       },
     });
 
-    const res = await fetch(url, {
+    const headers = signSigV4({
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        // NOTE: SigV4 signing required in production. Provide pre-signed
-        // credentials via an AWS SDK or a request-signing middleware.
-        "X-Amz-Security-Token": this.secretAccessKey,
-      },
+      url,
+      region: this.region,
+      service: "ses",
       body,
+      credentials: this.credentials,
+      headers: { "content-type": "application/json" },
     });
+
+    const res = await this.fetchImpl(url, { method: "POST", headers, body });
 
     if (!res.ok) {
       const detail = await res.text();
-      throw new Error(`SES API error ${res.status}: ${detail}`);
+      throw new SesSendError(res.status, detail);
     }
   }
 }
@@ -156,8 +278,7 @@ export function getEmailProvider(): EmailProvider {
     _provider = new SesEmailProvider({
       region: process.env.AWS_SES_REGION ?? "us-east-1",
       from: process.env.EMAIL_FROM ?? "noreply@globewallet.app",
-      accessKeyId: process.env.AWS_SES_ACCESS_KEY_ID ?? "",
-      secretAccessKey: process.env.AWS_SES_SECRET_ACCESS_KEY ?? "",
+      credentials: resolveSesCredentials(),
     });
   } else {
     _provider = new ConsoleEmailProvider();

@@ -23,17 +23,41 @@ export const DEFAULT_FEATURE_FLAGS = {
   feeBump: true,
   // POST /wallet/paths/strict-send and /paths/strict-receive work end to end.
   pathPayments: true,
-  // No social/guardian recovery flow exists anywhere in this backend.
-  // Off by default so a client doesn't render a "Recover account" entry
-  // point that 404s.
-  recovery: false,
-  // routes/price.ts is a literal placeholder — it always returns
-  // `price_usd: null, source: "not_configured"`. Off by default so a
-  // client doesn't render a price that is always null.
-  priceOracle: false,
+  // Guardian recovery build endpoints exist in routes/contract.ts
+  // (POST /contract/wallet/recovery/{initiate,approve,revoke-approval,
+  // execute,cancel,config}/build) backed by the on-chain recovery flow.
+  recovery: true,
+  // routes/price.ts serves real quotes from PriceService (CoinGecko + DEX
+  // consensus) via GET /price, /price/:asset and /price/:asset/history.
+  priceOracle: true,
 } as const satisfies Record<string, boolean>;
 
 export type FeatureFlagName = keyof typeof DEFAULT_FEATURE_FLAGS;
+
+/**
+ * The backend routes each flag depends on, as `{ file, path }` pairs where
+ * `file` is relative to `src/routes/` and `path` is the literal route string
+ * registered in that router. A test asserts every entry still exists so a
+ * flag can never advertise a feature whose route was removed or renamed.
+ */
+export const FEATURE_FLAG_ROUTES: Record<FeatureFlagName, ReadonlyArray<{ file: string; path: string }>> = {
+  multisig: [{ file: "wallet.ts", path: "/submit-multisig" }],
+  feeBump: [{ file: "wallet.ts", path: "/fee-bump" }],
+  pathPayments: [
+    { file: "wallet.ts", path: "/paths/strict-send" },
+    { file: "wallet.ts", path: "/paths/strict-receive" },
+  ],
+  recovery: [
+    { file: "contract.ts", path: "/wallet/recovery/initiate/build" },
+    { file: "contract.ts", path: "/wallet/recovery/approve/build" },
+    { file: "contract.ts", path: "/wallet/recovery/execute/build" },
+    { file: "contract.ts", path: "/wallet/recovery/cancel/build" },
+  ],
+  priceOracle: [
+    { file: "price.ts", path: "/:asset" },
+    { file: "price.ts", path: "/:asset/history" },
+  ],
+};
 export type FeatureFlags = Record<FeatureFlagName, boolean>;
 
 /**

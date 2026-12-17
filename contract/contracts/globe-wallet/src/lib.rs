@@ -827,7 +827,7 @@ impl GlobeWallet {
     /// * [`WalletError::UpgradeNotPending`] — no pending upgrade proposal
     /// * [`WalletError::UpgradeHashMismatch`] — provided hash doesn't match stored proposal
     /// * [`WalletError::UpgradeNotReady`] — timelock has not yet elapsed
-    /// * [`WalletError::UpgradeWasmNotUploaded`] — wasm hash was never registered on-chain
+    /// * Host trap (not a typed error) if the wasm hash was never uploaded — see below
     ///
     /// # Operational Notes
     /// Correct upgrade sequence is:
@@ -836,10 +836,18 @@ impl GlobeWallet {
     /// 3. Wait for the delay (in ledgers) to elapse
     /// 4. Call `execute_upgrade` with the same hash
     ///
-    /// If a WASM blob is never uploaded before `execute_upgrade` is called,
-    /// or if the upload happened on a different network than where
-    /// `execute_upgrade` is invoked, this function will catch that via
-    /// [`WalletError::UpgradeWasmNotUploaded`] rather than trapping.
+    /// Soroban has no on-chain query for "is this WASM hash uploaded", so an
+    /// unknown hash cannot be turned into a typed error here: the host traps
+    /// inside `update_current_contract_wasm`. Invalid hashes are instead
+    /// caught off-chain before execution (#366): the backend refuses to
+    /// build `propose_upgrade` / `execute_upgrade` transactions unless RPC
+    /// `getLedgerEntries` finds the `ContractCode` entry, and the upgrade
+    /// watcher re-checks the pending proposal every poll and alerts
+    /// (`upgrade_wasm_missing`) if the code entry disappears (e.g. archived).
+    /// Residual risk: a transaction built and signed outside the backend for
+    /// a never-uploaded or archived hash still traps; the trap aborts the
+    /// whole transaction, so the pending proposal and current code remain
+    /// unchanged.
     pub fn execute_upgrade(
         env: Env,
         executor: Address,
@@ -860,24 +868,8 @@ impl GlobeWallet {
         }
         Self::bump_instance_ttl(&env);
 
-        // Pre-check: attempt to verify the wasm hash exists before calling
-        // update_current_contract_wasm. This provides a typed WalletError
-        // rather than a host trap if the hash was never uploaded.
-        //
-        // Note: Soroban's SDK does not expose a direct "is_hash_registered"
-        // query, so we attempt a proof-of-concept: try to perform a benign
-        // operation that touches the registry. If that fails or if there is
-        // no reliable pre-check available in the current Soroban version,
-        // the fallback is to assume the host will trap gracefully.
-        //
-        // For now, we call update_current_contract_wasm directly and let
-        // the host trap if the hash is invalid. See issue #31 for a request
-        // to add Soroban SDK support for a pre-check query.
-        //
-        // TODO: Investigate if Soroban exposes a registry query method that
-        // can validate a hash before update_current_contract_wasm is called.
-        // If not available, this function may still trap on invalid hash.
-        
+        // Traps (atomically, with no state change) if `wasm_hash` is not
+        // uploaded; see the doc comment above for the off-chain pre-check.
         env.deployer().update_current_contract_wasm(wasm_hash.clone());
         env.storage().instance().remove(&DataKey::PendingUpgrade);
         emit_event(&env, "upgrade_executed", (executor, wasm_hash),

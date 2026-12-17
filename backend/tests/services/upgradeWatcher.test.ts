@@ -78,4 +78,21 @@ describe("UpgradeWatcher", () => {
     expect(status.history.map((h) => h.kind)).toEqual(["executed", "proposed"]);
     expect(status.lastCheckedLedger).toBe(60_001);
   });
+
+  it("reports whether the pending proposal's wasm is uploaded and alerts when it is missing (#366)", async () => {
+    const alert = jest.fn().mockResolvedValue(undefined);
+    const checkWasmUploaded = jest.fn().mockResolvedValueOnce(true).mockResolvedValue(false);
+    const fetchEvents = jest.fn().mockResolvedValue({ events: [proposed()], latestLedger: 600 });
+    const watcher = new UpgradeWatcher({ contractId: CONTRACT_ID, fetchEvents, alert, checkWasmUploaded });
+
+    await watcher.pollOnce();
+    expect(watcher.getStatus().pending?.wasmUploaded).toBe(true);
+    expect(checkWasmUploaded).toHaveBeenCalledWith(HASH.toString("hex"));
+
+    await watcher.pollOnce();
+    await watcher.pollOnce();
+    expect(watcher.getStatus().pending?.wasmUploaded).toBe(false);
+    const missing = alert.mock.calls.filter(([a]) => a.kind === "upgrade_wasm_missing");
+    expect(missing).toHaveLength(1);
+  });
 });

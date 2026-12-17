@@ -1,5 +1,8 @@
+import { readFileSync } from "fs";
+import { join } from "path";
 import {
   DEFAULT_FEATURE_FLAGS,
+  FEATURE_FLAG_ROUTES,
   parseFeatureFlagOverrides,
   resolveFeatureFlags,
 } from "../services/featureFlags";
@@ -44,5 +47,26 @@ describe("resolveFeatureFlags", () => {
     expect(resolved.recovery).toBe(true);
     expect(resolved.multisig).toBe(DEFAULT_FEATURE_FLAGS.multisig);
     expect(resolved.feeBump).toBe(DEFAULT_FEATURE_FLAGS.feeBump);
+  });
+});
+
+describe("FEATURE_FLAG_ROUTES", () => {
+  it("declares the routes for every flag", () => {
+    for (const name of Object.keys(DEFAULT_FEATURE_FLAGS)) {
+      const routes = FEATURE_FLAG_ROUTES[name as keyof typeof FEATURE_FLAG_ROUTES];
+      expect(routes?.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("every flag names a route that is registered in its router", () => {
+    for (const [name, routes] of Object.entries(FEATURE_FLAG_ROUTES)) {
+      for (const { file, path } of routes) {
+        const source = readFileSync(join(__dirname, "..", "routes", file), "utf8");
+        const registered = source.includes(`"${path}"`) || source.includes(`'${path}'`);
+        if (!registered) {
+          throw new Error(`flag "${name}" references missing route ${path} in routes/${file}`);
+        }
+      }
+    }
   });
 });

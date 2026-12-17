@@ -125,3 +125,33 @@ describe("GlobeWalletContract.submitSigned (issue #4)", () => {
     );
   });
 });
+
+describe("GlobeWalletContract upgrade builders reject unknown WASM hashes (issue #366)", () => {
+  afterEach(() => jest.restoreAllMocks());
+  const hash = "ab".repeat(32);
+  const proposer = StellarSdk.Keypair.random().publicKey();
+
+  it("refuses to build a proposal for a hash that is not uploaded", async () => {
+    const prepare = jest.spyOn(SorobanService.prototype, "prepareInvocation").mockResolvedValue(prepared);
+    const checker = jest.fn().mockResolvedValue(false);
+    const wallet = new GlobeWalletContract(new SorobanService(), undefined, checker);
+
+    await expect(
+      wallet.buildProposeUpgradeTx({ proposer, wasmHash: hash, delayInLedgers: 100 })
+    ).rejects.toMatchObject({ status: 400, code: "VALIDATION_ERROR" });
+    await expect(wallet.buildExecuteUpgradeTx({ executor: proposer, wasmHash: hash })).rejects.toMatchObject({
+      status: 400,
+    });
+    expect(checker).toHaveBeenCalledWith(hash);
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
+  it("builds the proposal when the hash is on the ledger", async () => {
+    jest.spyOn(SorobanService.prototype, "prepareInvocation").mockResolvedValue(prepared);
+    const wallet = new GlobeWalletContract(new SorobanService(), undefined, jest.fn().mockResolvedValue(true));
+
+    await expect(
+      wallet.buildProposeUpgradeTx({ proposer, wasmHash: hash, delayInLedgers: 100 })
+    ).resolves.toBe(prepared);
+  });
+});

@@ -12,6 +12,7 @@ export type OpsAlertKind =
   | "ttl_restored"
   | "upgrade_proposed"
   | "upgrade_executed"
+  | "upgrade_wasm_missing"
   | "channel_pool_exhausted"
   | "channel_topup_failed"
   | "channel_fee_bump_failed";

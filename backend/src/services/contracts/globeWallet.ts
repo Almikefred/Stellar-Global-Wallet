@@ -1,6 +1,6 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { config } from "../../config";
-import { AppError } from "../../errors/appError";
+import { AppError, ValidationError } from "../../errors/appError";
 import { SorobanService, ContractCallResult, PreparedInvocation } from "../soroban";
 import {
   SorobanContractError,
@@ -10,6 +10,7 @@ import {
 } from "../sorobanErrors";
 import type { SubmitSignedPending, SubmitSignedResult } from "../transactionEnvelope";
 import { deriveSacContractId } from "./sacVerification";
+import { getDefaultWasmUploadChecker, WasmUploadChecker } from "./wasmRegistry";
 import { describeGlobeWalletError, extractContractErrorCode, getGlobeWalletApiCode } from "./globeWalletErrors";
 import type {
   AssetInfo,
@@ -162,8 +163,31 @@ function withContractErrorCodes<T>(promise: Promise<T>): Promise<T> {
 export class GlobeWalletContract {
   constructor(
     private readonly soroban: SorobanService,
-    private readonly contractIdOverride?: string
+    private readonly contractIdOverride?: string,
+    private readonly wasmUploadChecker?: WasmUploadChecker
   ) {}
+
+  /**
+   * Refuses to build an upgrade transaction for a WASM hash that has not been
+   * uploaded to this network (#366): `execute_upgrade` would otherwise trap
+   * the host instead of returning a typed error.
+   */
+  private async assertWasmUploaded(wasmHash: string): Promise<void> {
+    const check = this.wasmUploadChecker ?? getDefaultWasmUploadChecker();
+    if (!(await check(wasmHash.toLowerCase()))) {
+      throw new ValidationError(
+        [
+          {
+            location: "body",
+            path: "wasmHash",
+            message: "no contract code with this hash is uploaded on this network; upload the WASM first",
+            value: wasmHash,
+          },
+        ],
+        "WASM hash is not uploaded"
+      );
+    }
+  }
 
   private contractId(): string {
     return requireContractId(this.contractIdOverride);
@@ -839,7 +863,8 @@ export class GlobeWalletContract {
   }
 
   /** Builds unsigned XDR proposing a timelocked contract upgrade (Upgrader role). */
-  buildProposeUpgradeTx(params: { proposer: string; wasmHash: string; delayInLedgers: number }): Promise<PreparedInvocation> {
+  async buildProposeUpgradeTx(params: { proposer: string; wasmHash: string; delayInLedgers: number }): Promise<PreparedInvocation> {
+    await this.assertWasmUploaded(params.wasmHash);
     return this.prepareWalletInvocation({
       method: "propose_upgrade",
       sourcePublicKey: params.proposer,
@@ -852,7 +877,8 @@ export class GlobeWalletContract {
   }
 
   /** Builds unsigned XDR executing a proposed upgrade after its timelock (Upgrader role). */
-  buildExecuteUpgradeTx(params: { executor: string; wasmHash: string }): Promise<PreparedInvocation> {
+  async buildExecuteUpgradeTx(params: { executor: string; wasmHash: string }): Promise<PreparedInvocation> {
+    await this.assertWasmUploaded(params.wasmHash);
     return this.prepareWalletInvocation({
       method: "execute_upgrade",
       sourcePublicKey: params.executor,

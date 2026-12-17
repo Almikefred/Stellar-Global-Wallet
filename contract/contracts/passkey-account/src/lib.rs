@@ -32,7 +32,7 @@
 use soroban_sdk::{
     auth::{Context, CustomAccountInterface},
     contract, contracterror, contractimpl, contracttype,
-    crypto::Hash,
+    crypto::Hash, panic_with_error,
     Bytes, BytesN, Env, Symbol, Vec,
 };
 
@@ -130,15 +130,19 @@ pub struct PasskeyAccount;
 
 #[contractimpl]
 impl PasskeyAccount {
-    /// Register the first admin passkey. Callable once; deploy and call it in
-    /// the same transaction so nobody can front-run the first signer.
-    pub fn init(env: Env, id: Bytes, public_key: BytesN<65>) -> Result<(), PasskeyError> {
+    /// Register the first admin passkey. Runs atomically as part of the
+    /// deployment (`deploy_v2` / `stellar contract deploy -- --id .. --public_key ..`),
+    /// so there is no window in which an uninitialized account exists and
+    /// anyone could register their own passkey first. There is deliberately
+    /// no public `init` entrypoint.
+    pub fn __constructor(env: Env, id: Bytes, public_key: BytesN<65>) {
         if env.storage().instance().has(&DataKey::AdminCount) {
-            return Err(PasskeyError::AlreadyInitialized);
+            panic_with_error!(&env, PasskeyError::AlreadyInitialized);
         }
-        Self::put_signer(&env, &id, &public_key, SignerRole::Admin, 0)?;
+        if let Err(e) = Self::put_signer(&env, &id, &public_key, SignerRole::Admin, 0) {
+            panic_with_error!(&env, e);
+        }
         env.storage().instance().set(&DataKey::AdminCount, &1u32);
-        Ok(())
     }
 
     /// Add a signer. Needs this account's own auth, i.e. an admin passkey.
