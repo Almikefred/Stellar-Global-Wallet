@@ -133,24 +133,26 @@ export function extractPredicateBounds(
     return null;
   };
 
-  const walk = (node: unknown): void => {
+  // `not` flips a bound: Horizon encodes "claimable after t" as
+  // `{not: {abs_before: t}}`, so under negation abs_before opens the window.
+  const walk = (node: unknown, negated: boolean): void => {
     if (!node || typeof node !== "object") return;
     const obj = node as Record<string, unknown>;
 
     if (obj.abs_after !== undefined || obj.abs_after_epoch !== undefined) {
       const d = toDate(obj.abs_after ?? obj.abs_after_epoch);
-      if (d) mergeAfter(d);
+      if (d) (negated ? mergeBefore : mergeAfter)(d);
     }
     if (obj.abs_before !== undefined || obj.abs_before_epoch !== undefined) {
       const d = toDate(obj.abs_before ?? obj.abs_before_epoch);
-      if (d) mergeBefore(d);
+      if (d) (negated ? mergeAfter : mergeBefore)(d);
     }
-    if (Array.isArray(obj.and)) obj.and.forEach(walk);
-    if (Array.isArray(obj.or)) obj.or.forEach(walk);
-    if (obj.not !== undefined) walk(obj.not);
+    if (Array.isArray(obj.and)) obj.and.forEach((n) => walk(n, negated));
+    if (Array.isArray(obj.or)) obj.or.forEach((n) => walk(n, negated));
+    if (obj.not !== undefined) walk(obj.not, !negated);
   };
 
-  walk(predicate);
+  walk(predicate, false);
   return bounds;
 }
 
