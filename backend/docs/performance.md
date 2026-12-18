@@ -39,3 +39,19 @@ Default thresholds (overridable per run, see `load-tests/config.js`):
 
 These are starting points, not measured targets — tighten or loosen them
 once the baseline above is filled in.
+
+## In-flight request coalescing
+
+Horizon reads are single-flighted at the HTTP client layer
+(`src/services/singleFlight.ts`): when several callers request the exact
+same URL while a GET is already in flight, they all await the one upstream
+response instead of each issuing their own call. This matters most for
+dashboard polling, where N open tabs or pollers would otherwise multiply
+Horizon load and rate-limit pressure. POSTs (transaction submission) are
+never coalesced, and a settled request is never cached — the next identical
+read always goes upstream.
+
+Metrics at `GET /api/v1/health/metrics`:
+
+- `horizon_coalesced_gets_total` — callers that joined an in-flight request.
+- `horizon_inflight_gets` — upstream GETs currently in flight.

@@ -26,6 +26,7 @@ import { baseAccountId } from "./transactionBuilder";
 import { accountRequiresMemo } from "./transactionBuilder";
 import { SendPrecheckWarning } from "./transactionBuilder";
 import { spendableBalance } from "./stellar";
+import { coalesceHorizonReads } from "./singleFlight";
 import { toStroops } from "../utils/stroops";
 
 export interface HorizonServiceOptions {
@@ -40,6 +41,9 @@ export class HorizonService {
   constructor(options: HorizonServiceOptions) {
     this.server = options.server;
     this.networkPassphrase = options.networkPassphrase;
+    // Coalesce identical in-flight Horizon GETs so dashboard polling does not
+    // multiply upstream calls (see singleFlight.ts).
+    coalesceHorizonReads(this.server.httpClient);
   }
 
   async getAccount(publicKey: string) {

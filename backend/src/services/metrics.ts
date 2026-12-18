@@ -268,6 +268,17 @@ export const metrics = {
       "Claimable balance notifications emitted, by kind and outcome"
     )
   ),
+  /** Identical in-flight Horizon GETs served by one shared upstream request. */
+  horizonCoalescedGets: register(
+    new Counter(
+      "horizon_coalesced_gets_total",
+      "In-flight Horizon GET callers that joined an identical upstream request"
+    )
+  ),
+  /** Horizon GETs currently in flight upstream (single-flight leaders). */
+  horizonInflightGets: register(
+    new Gauge("horizon_inflight_gets", "Horizon GET requests currently in flight upstream")
+  ),
 };
 
 export function renderMetrics(): string {
