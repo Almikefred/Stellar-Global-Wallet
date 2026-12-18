@@ -15,7 +15,9 @@ export type OpsAlertKind =
   | "upgrade_wasm_missing"
   | "channel_pool_exhausted"
   | "channel_topup_failed"
-  | "channel_fee_bump_failed";
+  | "channel_fee_bump_failed"
+  | "fee_sponsor_budget_alert"
+  | "fee_sponsor_abuse_blocked";
 
 export interface OpsAlert {
   kind: OpsAlertKind;

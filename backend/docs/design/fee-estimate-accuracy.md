@@ -24,12 +24,40 @@ records one sample per submission:
 Amounts are kept as strings at the edge and converted to `BigInt` internally so
 we never lose precision on large stroop values.
 
+## Prometheus metrics exported
+
+Every accepted sample is pushed into the shared metrics registry (see
+`backend/src/services/metrics.ts`) and scraped at `GET /api/v1/health/metrics`:
+
+| metric name                            | type      | labels          | meaning                                   |
+| -------------------------------------- | --------- | --------------- | ----------------------------------------- |
+| `fee_estimate_accuracy_ratio`          | histogram | `kind`          | Distribution of `actual / estimated`      |
+| `fee_estimate_accuracy_samples_total`  | counter   | `kind`, `band`  | Samples by kind and accuracy band         |
+| `fee_estimate_drift_alerts_total`      | counter   | `kind`          | Times the under-estimate rate exceeded the threshold |
+
+Percentiles (p50, p90, p99) of the ratio histogram answer "how accurately are
+we estimating fees?" in dashboards. `fee_estimate_accuracy_samples_total` with
+`band="under"` relative to the total drives the alert condition.
+
 ## Error bands
 
 A sample is `ok` when `|ratio - 1| <= tolerance` (default 10%). Below that it is
 `over` (we charged the user more than needed); above it is `under` (risk of
 `txINSUFFICIENT_FEE`). Counts per band are exposed for dashboards and a
 threshold on the `under` rate drives alerts.
+
+## Drift alert
+
+`checkFeeAccuracyDrift()` compares the current under-estimate rate against
+`TARGET_UNDER_RATE` (5%). When the rate exceeds the threshold and at least
+`minSamples` (default 10) samples have been recorded, it increments
+`fee_estimate_drift_alerts_total` and returns `true`. Callers that want
+rate-limited alerting (e.g. a webhook delivery) should debounce externally;
+the function itself fires once per call.
+
+The drift check is called after every accepted sample in
+`SorobanService.recordFeeAccuracy()` (Soroban submissions) and in
+`StellarService.relayParsed()` (classic submissions).
 
 ## Automatic margin tuning
 
@@ -48,6 +76,9 @@ a sample; the estimate is not counted as accurate.
 is capped under load.
 - **Concurrency**: recording is synchronous and lock-free per Node's event loop;
 aggregates are recomputed on read.
+- **Metrics errors**: both `recordFeeAccuracy` in SorobanService and
+`relayParsed` in StellarService wrap the recording call in a try/catch so a
+metrics bug never fails a confirmed transaction.
 
 ## Threat model
 

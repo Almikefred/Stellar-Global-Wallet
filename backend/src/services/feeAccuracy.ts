@@ -7,7 +7,15 @@
  *
  * Amounts are stroop strings at the edge and BigInt internally so large
  * values never lose precision. Samples live in a bounded ring buffer.
+ *
+ * Every accepted sample is also pushed into the shared Prometheus metrics
+ * registry (metrics.ts) so the ratio histogram and band counters are
+ * scrapeable at GET /api/v1/health/metrics alongside all other service
+ * metrics. The drift-alert function fires when the under-estimate rate across
+ * all recent samples exceeds TARGET_UNDER_RATE and can be called on each
+ * submission to surface sustained drift before it causes failed transactions.
  */
+import { metrics } from "./metrics";
 
 export type FeeKind = "classic" | "soroban";
 export type FeeBand = "under" | "ok" | "over";
@@ -72,6 +80,7 @@ export function recordFeeEstimate(
   if (estimated === null || actual === null || estimated === 0n) return null;
 
   const ratio = Number(actual) / Number(estimated);
+  const band = classifyRatio(ratio, tolerance);
   const sample: FeeSample = {
     hash: input.hash,
     kind: input.kind,
@@ -79,11 +88,17 @@ export function recordFeeEstimate(
     actual: actual.toString(),
     error: (actual - estimated).toString(),
     ratio,
-    band: classifyRatio(ratio, tolerance),
+    band,
     recordedAt: Date.now(),
   };
   samples.push(sample);
   if (samples.length > MAX_SAMPLES) samples.splice(0, samples.length - MAX_SAMPLES);
+
+  // Push into the shared Prometheus registry so the ratio histogram and
+  // per-band counts are visible at GET /api/v1/health/metrics.
+  metrics.feeAccuracyRatio.observe(ratio, { kind: input.kind });
+  metrics.feeAccuracySamples.inc({ kind: input.kind, band });
+
   return sample;
 }
 
@@ -121,6 +136,32 @@ export function recommendedMargin(currentMargin: number, kind?: FeeKind): number
     else if (bands.over === count) next = currentMargin * 0.95;
   }
   return Math.min(MAX_MARGIN, Math.max(MIN_MARGIN, next));
+}
+
+/**
+ * Checks whether the recent under-estimate rate exceeds `TARGET_UNDER_RATE`
+ * and, if so, increments the `feeDriftAlerts` counter and returns true.
+ *
+ * Call this after every accepted sample to get per-submission alerting. It is
+ * pure with respect to the ring-buffer state and idempotent for the counter —
+ * i.e. it only fires once per call; callers that want rate-limited alerting
+ * should debounce externally.
+ *
+ * Returns false when there are no samples yet (requires at least `minSamples`
+ * before making a judgement to avoid noise at startup).
+ */
+export function checkFeeAccuracyDrift(
+  kind?: FeeKind,
+  minSamples = 10
+): boolean {
+  const { count, bands } = summarizeFeeAccuracy(kind);
+  if (count < minSamples) return false;
+  const underRate = bands.under / count;
+  if (underRate > TARGET_UNDER_RATE) {
+    metrics.feeDriftAlerts.inc({ kind: kind ?? "all" });
+    return true;
+  }
+  return false;
 }
 
 /** Test helper. */

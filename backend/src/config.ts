@@ -524,6 +524,40 @@ const envSchema = z.object({
   // A wallet is "active" if one of its devices was seen within this many days.
   TTL_KEEPER_ACTIVE_DAYS: z.coerce.number().int().positive().default(90),
 
+  // #195 — fee sponsorship global budget controls.
+  //
+  // FEE_SPONSOR_GLOBAL_DAILY_STROOPS — total stroops the sponsor account may
+  // pay across ALL user accounts in one UTC calendar day. 0 means unlimited
+  // (not recommended for production). Defaults to 10 XLM (10^8 stroops).
+  FEE_SPONSOR_GLOBAL_DAILY_STROOPS: z.coerce
+    .number()
+    .int()
+    .nonnegative()
+    .default(100_000_000), // 10 XLM
+  // FEE_SPONSOR_ALERT_THRESHOLD — fraction of the global daily budget (0–1)
+  // that triggers an ops alert when crossed. 0.8 = alert at 80 % consumed.
+  FEE_SPONSOR_ALERT_THRESHOLD: z.coerce
+    .number()
+    .gt(0)
+    .lte(1)
+    .default(0.8),
+  // FEE_SPONSOR_ABUSE_WINDOW_MS — sliding window (ms) for the per-account
+  // request-rate abuse check. Accounts that exceed
+  // FEE_SPONSOR_ABUSE_MAX_REQUESTS in this window are blocked.
+  FEE_SPONSOR_ABUSE_WINDOW_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(60_000), // 1 minute
+  // FEE_SPONSOR_ABUSE_MAX_REQUESTS — maximum sponsored transactions an
+  // account may request within FEE_SPONSOR_ABUSE_WINDOW_MS before being
+  // flagged as abusive and blocked for the remainder of the window.
+  FEE_SPONSOR_ABUSE_MAX_REQUESTS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .default(5),
+
   // #185/#186 — optional ops webhook (Slack/Discord/PagerDuty-compatible JSON
   // POST) for near-expiry and upgrade-proposed alerts. Alerts are always
   // logged; the webhook is an extra channel.
