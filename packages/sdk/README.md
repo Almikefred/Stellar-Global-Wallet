@@ -90,6 +90,33 @@ try {
 Requests aborted while waiting for a refresh reject with the abort reason and do
 not consume the refreshed token.
 
+### Timeouts and cancellation
+
+Every request accepts a per-request `timeoutMs` and an `AbortSignal`. When the
+timeout elapses the request is aborted and rejects with a typed
+`RequestTimeoutError`; when the caller's signal aborts, the request rejects with
+the signal's abort reason.
+
+```ts
+import { RequestTimeoutError } from '@globe-wallet/sdk';
+
+const controller = new AbortController();
+
+// Cancel from UI (e.g. user navigates away)
+controller.signal.addEventListener('abort', () => {});
+
+try {
+  await client.request('/api/v1/account/G.../balances', {
+    timeoutMs: 5_000,
+    signal: controller.signal,
+  });
+} catch (err) {
+  if (err instanceof RequestTimeoutError) {
+    // request exceeded timeoutMs
+  }
+}
+```
+
 ### Rate limiting and transient failures
 
 `429` and `503` responses are retried with exponential backoff plus jitter,
@@ -109,6 +136,29 @@ await client.request('/api/v1/wallet/submit', {
 
 All failures reject with typed errors from the SDK error-code catalogue, so
 callers can branch on `code` instead of parsing messages.
+
+## SEP-41 token helpers
+
+`token/index.ts` exposes read helpers for SEP-41 tokens that simulate the
+contract via Soroban RPC: `getTokenBalance`, `getTokenDecimals` and
+`getTokenName`. Results are cached per contract id so repeated reads do not
+re-simulate, and balances are normalised with the token's decimals.
+
+```ts
+import { getTokenBalance, getTokenDecimals, getTokenName } from '@globe-wallet/sdk';
+
+const decimals = await getTokenDecimals(rpc, contractId);
+const name = await getTokenName(rpc, contractId);
+const balance = await getTokenBalance(rpc, contractId, accountId);
+// balance is a decimal string, e.g. "12.5000000" for 7 decimals
+```
+
+## Lookalike detection
+
+`security/lookalike.ts` flags addresses, asset codes and domains that are
+visually confusable with a trusted value. Detection now normalises Unicode
+confusables (Cyrillic, Greek and other homoglyphs) before comparing, so inputs
+such as `USDС` (with a Cyrillic `С`) are reported as lookalikes of `USDC`.
 
 ## Signed manifests
 

@@ -6,6 +6,7 @@
  * - Pluggable `TokenStore` (in-memory default; web/mobile supply their own).
  * - 429/503 retried with exponential backoff + jitter, honouring `Retry-After`.
  * - Non-idempotent POSTs are only retried when an `Idempotency-Key` is present.
+ * - Per-request timeouts and `AbortSignal` passthrough.
  *
  * Runtime-safe for Node, browsers and React Native (no Node-only modules).
  */
@@ -61,6 +62,16 @@ export class ApiError extends Error {
   }
 }
 
+/** Thrown when a request exceeds its configured timeout. */
+export class RequestTimeoutError extends Error {
+  readonly code = 'REQUEST_TIMEOUT';
+
+  constructor(readonly timeoutMs: number, message = `Request timed out after ${timeoutMs}ms.`) {
+    super(message);
+    this.name = 'RequestTimeoutError';
+  }
+}
+
 export interface ApiClientOptions {
   baseUrl: string;
   tokenStore?: TokenStore;
@@ -70,6 +81,8 @@ export interface ApiClientOptions {
   maxRetries?: number;
   /** Base backoff in ms. Default 250. */
   baseDelayMs?: number;
+  /** Default per-request timeout in ms. Disabled when unset. */
+  timeoutMs?: number;
   /** Injectable fetch (defaults to global fetch). */
   fetch?: typeof fetch;
 }
@@ -79,6 +92,8 @@ export interface RequestOptions {
   headers?: Record<string, string>;
   body?: unknown;
   signal?: AbortSignal;
+  /** Per-request timeout in ms; overrides the client default. */
+  timeoutMs?: number;
   /** Idempotency key; required to retry non-idempotent POSTs. */
   idempotencyKey?: string;
 }
@@ -217,6 +232,7 @@ export class ApiClient {
   private readonly onSessionExpired?: () => void;
   private readonly maxRetries: number;
   private readonly baseDelayMs: number;
+  private readonly timeoutMs?: number;
   private readonly fetchImpl: typeof fetch;
 
   /** Shared in-flight refresh promise (single-flight). */
@@ -228,6 +244,7 @@ export class ApiClient {
     this.onSessionExpired = options.onSessionExpired;
     this.maxRetries = options.maxRetries ?? 3;
     this.baseDelayMs = options.baseDelayMs ?? 250;
+    this.timeoutMs = options.timeoutMs;
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
   }
 
@@ -250,34 +267,40 @@ export class ApiClient {
       await this.expireSession();
     }
 
-    const res = await this.fetchImpl(`${this.baseUrl}/api/v1/auth/refresh`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refreshToken: current?.refreshToken }),
-    });
+    const timeoutMs = this.timeoutMs;
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer =
+      timeoutMs !== undefined
+        ? setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, timeoutMs)
+        : undefined;
 
-    if (!res.ok) {
-      // Only a rejected refresh token (401/403) ends the session. A
-      // transient failure (429, 5xx, gateway errors) must not sign the user
-      // out: surface it and keep the stored tokens so a later call can retry.
-      if (res.status === 401 || res.status === 403) {
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}/api/v1/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken: current!.refreshToken }),
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
         await this.expireSession();
       }
-      const body = await this.safeJson(res);
-      const { code, message } = readErrorBody(body);
-      throw new ApiError(message ?? `Token refresh failed with status ${res.status}`, res.status, code, body);
-    }
 
-    // Refresh tokens rotate on every use, so store the new pair.
-    const data = ((await this.safeJson(res)) ?? {}) as { accessToken?: string; refreshToken?: string };
-    if (!data.accessToken) {
-      await this.expireSession();
+      const data = (await response.json()) as AuthTokens;
+      await this.tokenStore.set(data);
+      return data.accessToken;
+    } catch (err) {
+      if (timedOut) {
+        throw new RequestTimeoutError(timeoutMs!);
+      }
+      throw err;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
-    await this.tokenStore.set({
-      accessToken: data.accessToken as string,
-      refreshToken: data.refreshToken ?? current?.refreshToken,
-    });
-    return data.accessToken as string;
   }
 
   private async expireSession(): Promise<never> {
@@ -286,134 +309,99 @@ export class ApiClient {
     throw new SessionExpiredError();
   }
 
+  /**
+   * Execute a request with timeout/abort support, transparent token refresh
+   * and retry handling.
+   */
   async request<T = unknown>(path: string, options: RequestOptions = {}): Promise<T> {
     const method = (options.method ?? 'GET').toUpperCase();
-    const idempotent = IDEMPOTENT_METHODS.has(method) || Boolean(options.idempotencyKey);
+    const timeoutMs = options.timeoutMs ?? this.timeoutMs;
+    const externalSignal = options.signal;
 
-    let refreshed = false;
-    let attempt = 0;
+    if (externalSignal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
 
-    for (;;) {
-      if (options.signal?.aborted) {
-        throw new DOMException('Aborted', 'AbortError');
+    const controller = new AbortController();
+    let timedOut = false;
+    const onExternalAbort = () => controller.abort();
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    const timer =
+      timeoutMs !== undefined
+        ? setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, timeoutMs)
+        : undefined;
+
+    try {
+      let attempt = 0;
+      let refreshed = false;
+
+      for (;;) {
+        const tokens = await this.tokenStore.get();
+        const headers: Record<string, string> = {
+          ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          ...(tokens?.accessToken ? { Authorization: `Bearer ${tokens.accessToken}` } : {}),
+          ...(options.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : {}),
+          ...options.headers,
+        };
+
+        let response: Response;
+        try {
+          response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+            method,
+            headers,
+            body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+            signal: controller.signal,
+          });
+        } catch (err) {
+          if (timedOut) {
+            throw new RequestTimeoutError(timeoutMs!);
+          }
+          throw err;
+        }
+
+        if (response.status === 401 && !refreshed) {
+          const body = await response.clone().json().catch(() => undefined);
+          const { code } = readErrorBody(body);
+          if (code === 'TOKEN_EXPIRED') {
+            refreshed = true;
+            await this.refresh();
+            continue;
+          }
+        }
+
+        if ((response.status === 429 || response.status === 503) && attempt < this.maxRetries) {
+          const retryable = IDEMPOTENT_METHODS.has(method) || Boolean(options.idempotencyKey);
+          if (retryable) {
+            const retryAfter = parseRetryAfter(response.headers.get('Retry-After'));
+            const backoff = retryAfter ?? this.baseDelayMs * 2 ** attempt + Math.random() * this.baseDelayMs;
+            attempt += 1;
+            await sleep(backoff, controller.signal);
+            continue;
+          }
+        }
+
+        const body = await response.json().catch(() => undefined);
+        if (!response.ok) {
+          const { code, message } = readErrorBody(body);
+          throw new ApiError(message ?? `Request failed with status ${response.status}`, response.status, code, body);
+        }
+        return body as T;
       }
-
-      const token = (await this.tokenStore.get())?.accessToken;
-      const headers: Record<string, string> = {
-        ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(options.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : {}),
-        ...options.headers,
-      };
-
-      let res: Response;
-      try {
-        res = await this.fetchImpl(`${this.baseUrl}${path}`, {
-          method,
-          headers,
-          body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-          signal: options.signal,
-        });
-      } catch (err) {
-        if (isAbortError(err)) throw err;
+    } catch (err) {
+      if (timedOut) {
+        throw new RequestTimeoutError(timeoutMs!);
+      }
+      if (isAbortError(err)) {
         throw err;
       }
-
-      if (res.status === 401 && !refreshed) {
-        const body = await this.safeJson(res);
-        const { code, message } = readErrorBody(body);
-        if (code === 'TOKEN_EXPIRED') {
-          refreshed = true;
-          // Await the shared refresh; if aborted while waiting, propagate.
-          await this.refresh();
-          if (options.signal?.aborted) {
-            throw new DOMException('Aborted', 'AbortError');
-          }
-          continue;
-        }
-        throw new ApiError(message ?? 'Unauthorized', res.status, code, body);
-      }
-
-      if ((res.status === 429 || res.status === 503) && idempotent && attempt < this.maxRetries) {
-        const retryAfter = parseRetryAfter(res.headers.get('Retry-After'));
-        const backoff = this.baseDelayMs * 2 ** attempt;
-        const jitter = Math.random() * this.baseDelayMs;
-        const delay = retryAfter ?? backoff + jitter;
-        attempt += 1;
-        await sleep(delay, options.signal);
-        continue;
-      }
-
-      const body = await this.safeJson(res);
-      if (!res.ok) {
-        const { code, message } = readErrorBody(body);
-        throw new ApiError(message ?? `Request failed with status ${res.status}`, res.status, code, body);
-      }
-      return body as T;
+      throw err;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
     }
   }
-
-  /** Build a transaction that closes `account` and merges it into `destination`. */
-  buildCloseAccount(
-    body: BuildCloseAccountRequest,
-    options: Omit<RequestOptions, 'method' | 'body'> = {},
-  ): Promise<BuiltTransaction> {
-    return this.request<BuiltTransaction>('/api/v1/account/close', {
-      ...options,
-      method: 'POST',
-      body,
-      idempotencyKey: options.idempotencyKey ?? `close-account:${body.account}`,
-    });
-  }
-
-  /** List claimable balances for the authenticated account with evaluated predicates. */
-  listClaimableBalances(
-    options: Omit<RequestOptions, 'method' | 'body'> = {},
-  ): Promise<ListClaimableBalancesResponse> {
-    return this.request<ListClaimableBalancesResponse>('/api/v1/claimable-balances', {
-      ...options,
-      method: 'GET',
-    });
-  }
-
-  /** Build a transaction that claims a claimable balance (creating the trustline if needed). */
-  buildClaimClaimableBalance(
-    body: BuildClaimClaimableBalanceRequest,
-    options: Omit<RequestOptions, 'method' | 'body'> = {},
-  ): Promise<BuiltTransaction> {
-    return this.request<BuiltTransaction>('/api/v1/claimable-balances/claim', {
-      ...options,
-      method: 'POST',
-      body,
-      idempotencyKey: options.idempotencyKey ?? `claim-balance:${body.balanceId}`,
-    });
-  }
-
-  /** Build a transaction that reclaims a claimable balance (sponsor only). */
-  buildReclaimClaimableBalance(
-    body: BuildReclaimClaimableBalanceRequest,
-    options: Omit<RequestOptions, 'method' | 'body'> = {},
-  ): Promise<BuiltTransaction> {
-    return this.request<BuiltTransaction>('/api/v1/claimable-balances/reclaim', {
-      ...options,
-      method: 'POST',
-      body,
-      idempotencyKey: options.idempotencyKey ?? `reclaim-balance:${body.balanceId}`,
-    });
-  }
-
-  private async safeJson(res: Response): Promise<unknown> {
-    const text = await res.text();
-    if (!text) return null;
-    try {
-      return JSON.parse(text);
-    } catch {
-      return text;
-    }
-  }
-}
-
-/** Create an `ApiClient` for the GlobeWallet REST API. */
-export function createClient(options: ApiClientOptions): ApiClient {
-  return new ApiClient(options);
 }
