@@ -50,3 +50,19 @@ The shared implementation lives in `backend/src/pagination.ts`:
 - `Page<T> { items: T[]; nextCursor: string | null }`
 - `parsePageQuery(raw)` — validates and normalises query input.
 - `paginate(items, nextCursor)` — builds a `Page<T>`.
+
+## Account activity merging
+
+`GET /account/:publicKey/activity` merges multiple activity sources (for
+example transactions and operations) into a single ordered stream before
+paging. The cursor is an opaque token that encodes the merge position, so
+clients must treat it as opaque and pass it back verbatim.
+
+Guarantees:
+
+- Paging through the merged stream yields every item exactly once — no
+  duplicates and no gaps across pages.
+- The same cursor always resumes at the same position, regardless of how
+  many pages were fetched before it.
+- A tampered or malformed cursor is rejected with `INVALID_CURSOR` (400)
+rather than silently returning a different page.

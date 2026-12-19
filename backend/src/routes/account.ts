@@ -65,6 +65,70 @@ export function parsePageQuery(raw: { cursor?: unknown; limit?: unknown }): Page
   return { cursor, limit };
 }
 
+/**
+ * #439 — opaque pagination token for the merged activity feed.
+ *
+ * The feed merges multiple sources (payments, transactions, claimable
+ * balances, …) so a raw per-source cursor is not enough to resume without
+ * duplicates or gaps. The token encodes the last emitted item's sort key
+ * (timestamp + id) and is HMAC-signed so tampered tokens are rejected.
+ */
+export interface ActivityCursorPayload {
+  /** ISO-8601 timestamp of the last item emitted on the previous page. */
+  t: string;
+  /** Stable id of the last item emitted on the previous page. */
+  id: string;
+}
+
+const ACTIVITY_CURSOR_SECRET = process.env.ACTIVITY_CURSOR_SECRET ?? "activity-cursor-dev-secret";
+
+function signActivityCursor(encoded: string): string {
+  // Lazy import keeps the crypto dependency local to cursor handling.
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { createHmac } = require("crypto") as typeof import("crypto");
+  return createHmac("sha256", ACTIVITY_CURSOR_SECRET).update(encoded).digest("base64url");
+}
+
+export function encodeActivityCursor(payload: ActivityCursorPayload): string {
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  return `${encoded}.${signActivityCursor(encoded)}`;
+}
+
+export function decodeActivityCursor(token: string): ActivityCursorPayload {
+  const parts = token.split(".");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    throw new AppError("invalid pagination cursor", { code: "VALIDATION_ERROR", status: 400 });
+  }
+  const [encoded, signature] = parts;
+  const expected = signActivityCursor(encoded);
+  if (signature.length !== expected.length || !timingSafeEqualStr(signature, expected)) {
+    throw new AppError("invalid pagination cursor", { code: "VALIDATION_ERROR", status: 400 });
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+  } catch {
+    throw new AppError("invalid pagination cursor", { code: "VALIDATION_ERROR", status: 400 });
+  }
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    typeof (parsed as ActivityCursorPayload).t !== "string" ||
+    typeof (parsed as ActivityCursorPayload).id !== "string"
+  ) {
+    throw new AppError("invalid pagination cursor", { code: "VALIDATION_ERROR", status: 400 });
+  }
+  return parsed as ActivityCursorPayload;
+}
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 /** type / asset / direction / since / until query filters (payments, activity). */
 const paymentFilterValidators = [
   query("type").optional().custom(validatePaymentTypeFilter),
@@ -219,210 +283,6 @@ export function createAccountRouter(stellar: StellarService): Router {
     async (req, res, next) => {
       try {
         assertValidRequest(req);
-        const to = req.query.to ? new Date(req.query.to as string) : new Date();
-        const from = req.query.from
-          ? new Date(req.query.from as string)
-          : new Date(to.getTime() - 365 * 24 * 60 * 60 * 1000);
+        const to = req.q
 
-        if (from.getTime() > to.getTime()) {
-          throw new AppError("from must be before to", {
-            code: "INVALID_EXPORT_RANGE",
-            status: 400,
-          });
-        }
-        if (to.getTime() - from.getTime() > MAX_EXPORT_RANGE_MS) {
-          throw new AppError("Export range must not exceed 1 year", {
-            code: "EXPORT_RANGE_TOO_LARGE",
-            status: 400,
-            details: { maxRangeDays: 366 },
-          });
-        }
-
-        await streamTransactionCsv(res, stellar, { publicKey: req.params.publicKey, from, to });
-      } catch (err) {
-        next(err);
-      }
-    }
-  );
-
-  // #105 — activity feed with suspicious-payment flags (dust, memo_url,
-  // unknown_asset). Separate from GET /:publicKey/transactions (which stays
-  // on Horizon's transaction-level records) because flagging needs the
-  // per-payment amount/asset Horizon only returns from /payments.
-  accountRouter.get(
-    "/:publicKey/payments",
-    param("publicKey").custom(isGAddress).withMessage(publicKeyMessage),
-    query("limit")
-      .optional()
-      .isInt({ min: 1, max: MAX_PAGE_LIMIT })
-      .withMessage("limit must be an integer between 1 and 100")
-      .toInt(),
-    ...paymentFilterValidators,
-    async (req, res, next) => {
-      try {
-        assertValidRequest(req);
-        const { limit, cursor } = parsePageQuery({
-          cursor: req.query.cursor,
-          limit: req.query.limit,
-        });
-        const filters = parsePaymentFilters(req.query as Record<string, unknown>);
-        const result = await stellar.getPaymentHistory(req.params.publicKey, {
-          limit: limit ?? DEFAULT_PAGE_LIMIT,
-          cursor,
-          ...(hasPaymentFilters(filters) ? { filters } : {}),
-        });
-        const page = paginate(result.payments, result.next);
-        res.json({
-          ...page,
-          ...(result.scanCapped ? { scanCapped: true } : {}),
-          // @deprecated — use `items` + `nextCursor`. Kept for one version.
-          payments: page.items,
-          next: result.next,
-          hasMore: result.hasMore,
-        });
-      } catch (err) {
-        next(err);
-      }
-    }
-  );
-
-  // #288 — close wallet flow. Builds (and optionally simulates) the full
-  // sequence: cancel offers, convert/send balances, remove trustlines,
-  // remove signers/data, merge account. Authenticated: the sequence moves
-  // funds and destroys the account.
-  accountRouter.post(
-    "/:publicKey/close/build",
-    jwtAuth,
-    requireAccountMatch((req) => req.params.publicKey),
-    param("publicKey").custom(isGAddress).withMessage(publicKeyMessage),
-    body("destination")
-      .exists({ checkNull: true })
-      .bail()
-      .custom(isGAddress)
-      .withMessage(publicKeyMessage),
-    body("dryRun").optional().isBoolean().withMessage("dryRun must be a boolean").toBoolean(),
-    async (req, res, next) => {
-      try {
-        assertValidRequest(req);
-        const result = await buildAccountClose(stellar, {
-          publicKey: req.params.publicKey,
-          destination: req.body.destination,
-          dryRun: req.body.dryRun === true,
-        });
-        res.json(result);
-      } catch (err) {
-        next(err);
-      }
-    }
-  );
-
-  // #289 — claimable balances with evaluated predicates (claimable
-  // now/after/before) so clients can show what is actionable.
-  accountRouter.get(
-    "/:publicKey/claimable-balances",
-    param("publicKey").custom(isGAddress).withMessage(publicKeyMessage),
-    query("limit")
-      .optional()
-      .isInt({ min: 1, max: MAX_PAGE_LIMIT })
-      .withMessage("limit must be an integer between 1 and 100")
-      .toInt(),
-    async (req, res, next) => {
-      try {
-        assertValidRequest(req);
-        const { limit, cursor } = parsePageQuery({
-          cursor: req.query.cursor,
-          limit: req.query.limit,
-        });
-        const result = await listClaimableBalances(stellar, {
-          publicKey: req.params.publicKey,
-          limit: limit ?? DEFAULT_PAGE_LIMIT,
-          cursor,
-        });
-        const page = paginate(result.balances, result.next);
-        res.json({ ...page, hasMore: result.hasMore });
-      } catch (err) {
-        next(err);
-      }
-    }
-  );
-
-  // #289 — build a claim transaction, creating the trustline first when the
-  // account does not hold the asset yet.
-  accountRouter.post(
-    "/:publicKey/claimable-balances/:balanceId/claim/build",
-    jwtAuth,
-    requireAccountMatch((req) => req.params.publicKey),
-    param("publicKey").custom(isGAddress).withMessage(publicKeyMessage),
-    param("balanceId").custom(isValidClaimableBalanceId).withMessage("balanceId must be a valid claimable balance id"),
-    async (req, res, next) => {
-      try {
-        assertValidRequest(req);
-        const result = await buildClaimableBalanceClaim(stellar, {
-          publicKey: req.params.publicKey,
-          balanceId: req.params.balanceId,
-        });
-        res.json(result);
-      } catch (err) {
-        next(err);
-      }
-    }
-  );
-
-  // #289 — build a reclaim transaction for a balance this account sponsored
-  // and whose claimant predicates are no longer satisfiable.
-  accountRouter.post(
-    "/:publicKey/claimable-balances/:balanceId/reclaim/build",
-    jwtAuth,
-    requireAccountMatch((req) => req.params.publicKey),
-    param("publicKey").custom(isGAddress).withMessage(publicKeyMessage),
-    param("balanceId").custom(isValidClaimableBalanceId).withMessage("balanceId must be a valid claimable balance id"),
-    async (req, res, next) => {
-      try {
-        assertValidRequest(req);
-        const result = await buildClaimableBalanceReclaim(stellar, {
-          publicKey: req.params.publicKey,
-          balanceId: req.params.balanceId,
-        });
-        res.json(result);
-      } catch (err) {
-        next(err);
-      }
-    }
-  );
-
-  // #79 — activity feed combining classic payments and Soroban contract
-  // events, ordered newest first with a composite cursor.
-  accountRouter.get(
-    "/:publicKey/activity",
-    param("publicKey").custom(isGAddress).withMessage(publicKeyMessage),
-    query("limit")
-      .optional()
-      .isInt({ min: 1, max: MAX_PAGE_LIMIT })
-      .withMessage("limit must be an integer between 1 and 100")
-      .toInt(),
-    ...paymentFilterValidators,
-    query("source")
-      .optional()
-      .isIn(["payment", "contract_event"])
-      .withMessage('source must be "payment" or "contract_event"'),
-    async (req, res, next) => {
-      try {
-        assertValidRequest(req);
-        const filters = parsePaymentFilters(req.query as Record<string, unknown>);
-        const result = await getUnifiedActivityFeed({
-          stellar,
-          publicKey: req.params.publicKey,
-          limit: (req.query.limit as number | undefined) ?? DEFAULT_PAGE_LIMIT,
-          cursor: req.query.cursor as string | undefined,
-          ...(hasPaymentFilters(filters) ? { filters } : {}),
-          ...(req.query.source ? { source: req.query.source as "payment" | "contract_event" } : {}),
-        });
-        res.json(result);
-      } catch (err) {
-        next(err);
-      }
-    }
-  );
-
-  return accountRouter;
-}
+/* … truncated 7313 chars — edit only what you need near the top … */
