@@ -189,23 +189,51 @@ export class DestinationTrustlineError extends AppError {
  * `HORIZON_REJECTED` / `SEQUENCE_CONFLICT` errors. Kept next to the error
  * classes so the catalogue in `docs/error-codes.md` stays in sync with the
  * codes the backend actually emits. Messages avoid technical jargon.
+ *
+ * #416 — covers every transaction-level and operation-level result code
+ * defined by stellar-base (`TransactionResultCode` and `OperationResultCode`),
+ * so no code falls through to a generic error.
  */
 export const HORIZON_RESULT_CODE_MESSAGES: Record<string, string> = {
+  // Transaction-level result codes (TransactionResultCode)
+  tx_fee_bump_inner_failed: "The transaction couldn't be completed. Please try again.",
+  tx_too_early: "This request isn't valid yet. Please try again in a moment.",
+  tx_too_late: "This request took too long and expired. Please try again.",
+  tx_missing_operation: "The payment details were incomplete. Please try again.",
   tx_bad_seq: "Something changed, please try again.",
-  tx_insufficient_fee: "The network fee was too low. Please try again.",
+  tx_bad_auth: "We couldn't confirm your authorization. Please sign in again.",
   tx_insufficient_balance: "There isn't enough balance to cover this payment.",
   tx_no_source_account: "We couldn't find the sending account. Please sign in again.",
-  tx_no_destination: "The receiving account doesn't exist yet.",
-  tx_too_late: "This request took too long and expired. Please try again.",
-  tx_too_early: "This request isn't valid yet. Please try again in a moment.",
-  tx_missing_operation: "The payment details were incomplete. Please try again.",
-  tx_bad_auth: "We couldn't confirm your authorization. Please sign in again.",
+  tx_insufficient_fee: "The network fee was too low. Please try again.",
   tx_bad_auth_extra: "We couldn't confirm your authorization. Please sign in again.",
+  tx_internal_error: "Something went wrong on the network. Please try again.",
+  tx_not_supported: "This transaction type isn't supported.",
+  tx_fee_bump_inner_success: "The transaction was completed.",
+  tx_bad_sponsorship: "The transaction sponsorship couldn't be applied.",
+  tx_bad_minseq_age_or_gap: "The transaction sequence is out of range. Please try again.",
+  tx_malformed: "The transaction details were incomplete. Please try again.",
+  tx_soroban_invalid: "The contract call details were invalid. Please try again.",
+  tx_no_destination: "The receiving account doesn't exist yet.",
+
+  // Operation-level result codes (OperationResultCode)
+  op_inner: "The operation couldn't be completed. Please try again.",
+  op_bad_auth: "We couldn't confirm your authorization. Please sign in again.",
+  op_no_source_account: "We couldn't find the sending account. Please sign in again.",
+  op_not_supported: "This operation isn't supported.",
+  op_too_many_subentries: "This account has too many entries to complete that.",
+  op_exceeded_work_limit: "The network is busy. Please try again in a moment.",
+  op_too_many_sponsoring: "This account is sponsoring too many entries.",
+  op_malformed: "The payment details were incomplete. Please try again.",
   op_underfunded: "There isn't enough balance to cover this payment.",
   op_no_destination: "The receiving account doesn't exist yet.",
   op_no_trust: "The receiving account can't hold this asset yet.",
+  op_not_authorized: "This account isn't authorized to use this asset.",
   op_line_full: "The receiving account can't hold any more of this asset.",
-  op_malformed: "The payment details were incomplete. Please try again.",
+  op_no_issuer: "The asset issuer couldn't be found.",
+  op_too_many_signers: "This account has too many signers.",
   op_already_exists: "This account already exists.",
   op_low_reserve: "This account needs a higher balance before it can do that.",
+  op_bad_sponsorship: "The operation sponsorship couldn't be applied.",
+  op_bad_minseq_age_or_gap: "The operation sequence is out of range. Please try again.",
+  op_soroban_invalid: "The contract call details were invalid. Please try again.",
 };

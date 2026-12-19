@@ -19,3 +19,37 @@ export function scopedKey(key: string, network: string = config.STELLAR_NETWORK)
 export function currentNetwork(): string {
   return config.STELLAR_NETWORK;
 }
+
+/**
+ * Error thrown when an envelope targets a network other than the active one.
+ */
+export class NetworkMismatchError extends Error {
+  readonly code = "NETWORK_MISMATCH";
+  readonly expected: string;
+  readonly actual: string;
+
+  constructor(actual: string, expected: string = config.STELLAR_NETWORK) {
+    super(`Network mismatch: expected "${expected}" but received "${actual}"`);
+    this.name = "NetworkMismatchError";
+    this.expected = expected;
+    this.actual = actual;
+  }
+}
+
+/**
+ * Asserts that the given network matches the active network, throwing a
+ * NetworkMismatchError otherwise. Use on every submit path to refuse
+ * mixed-network requests (e.g. a testnet envelope submitted to mainnet).
+ */
+export function assertNetwork(network: string | undefined | null, expected: string = config.STELLAR_NETWORK): void {
+  if (!network || network !== expected) {
+    throw new NetworkMismatchError(network ?? "<missing>", expected);
+  }
+}
+
+/**
+ * Returns true when the given network matches the active network.
+ */
+export function isNetworkMatch(network: string | undefined | null, expected: string = config.STELLAR_NETWORK): boolean {
+  return !!network && network === expected;
+}

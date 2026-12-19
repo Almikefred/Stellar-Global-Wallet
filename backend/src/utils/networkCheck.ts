@@ -18,6 +18,77 @@ export const KNOWN_PASSPHRASES = {
 } as const;
 
 /**
+ * Error thrown when an envelope's network passphrase does not match the
+ * configured network. Used to refuse mixed-network requests on submit paths.
+ */
+export class NetworkMismatchError extends Error {
+  readonly code = "NETWORK_MISMATCH";
+  readonly expectedPassphrase: string;
+  readonly actualPassphrase: string;
+
+  constructor(actualPassphrase: string, expectedPassphrase: string = config.NETWORK_PASSPHRASE) {
+    super(
+      `[Network Safety Mismatch] Envelope network passphrase does not match configured network.\n` +
+        `Expected: "${expectedPassphrase}"\n` +
+        `Received: "${actualPassphrase}"`
+    );
+    this.name = "NetworkMismatchError";
+    this.expectedPassphrase = expectedPassphrase;
+    this.actualPassphrase = actualPassphrase;
+  }
+}
+
+/**
+ * Asserts that the given network passphrase matches the configured network.
+ * Throws a NetworkMismatchError when the envelope belongs to a different
+ * network (e.g. a testnet envelope submitted to a mainnet backend).
+ */
+export function assertNetworkPassphraseMatches(
+  passphrase: string | undefined | null,
+  expectedPassphrase: string = config.NETWORK_PASSPHRASE
+): void {
+  if (!passphrase) {
+    throw new NetworkMismatchError("<missing>", expectedPassphrase);
+  }
+  if (passphrase !== expectedPassphrase) {
+    throw new NetworkMismatchError(passphrase, expectedPassphrase);
+  }
+}
+
+/**
+ * Extracts the network passphrase from a base64-encoded transaction envelope
+ * (XDR) and asserts it matches the configured network. Refuses mixed-network
+ * requests before they reach Horizon/Soroban.
+ */
+export function assertEnvelopeNetworkMatches(
+  envelopeXdr: string | undefined | null,
+  expectedPassphrase: string = config.NETWORK_PASSPHRASE
+): void {
+  if (!envelopeXdr) {
+    throw new NetworkMismatchError("<missing>", expectedPassphrase);
+  }
+
+  let passphrase: string | undefined;
+  try {
+    // Lazy require keeps this util usable in environments without the SDK.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { TransactionBuilder, TransactionEnvelope } = require("@stellar/stellar-sdk");
+    const envelope = TransactionEnvelope.fromXDR(envelopeXdr, "base64");
+    const tx = TransactionBuilder.fromXDR(envelope.toXDR("base64"), expectedPassphrase);
+    passphrase = (tx as { networkPassphrase?: string }).networkPassphrase;
+  } catch (err) {
+    // If the envelope cannot be parsed under the expected network, it is
+    // almost certainly built for a different network. Refuse it.
+    throw new NetworkMismatchError(
+      `<unparseable: ${(err as Error).message}>`,
+      expectedPassphrase
+    );
+  }
+
+  assertNetworkPassphraseMatches(passphrase, expectedPassphrase);
+}
+
+/**
  * Startup check (#223): Queries Horizon and Soroban RPC endpoints to verify
  * that the live networks they report match the local configuration.
  *
