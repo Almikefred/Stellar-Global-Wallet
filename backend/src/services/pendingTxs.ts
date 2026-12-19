@@ -79,6 +79,71 @@ export function verifiedSigners(tx: Transaction, account: AccountSigners): strin
   return found;
 }
 
+/**
+ * #414 — Validate every signature attached to an uploaded transaction against
+ * the account's active ed25519 signers before storing or merging.
+ *
+ * Rejects:
+ * - Any signature whose 4-byte hint does not match a known active (weight > 0) signer (`UNKNOWN_SIGNER`, 400)
+ * - Any signature whose hint matches a known signer but fails ed25519 verification (`INVALID_SIGNATURE`, 400)
+ *
+ * Returns the deduplicated list of verified signer public keys.
+ */
+export function validateUploadedSignatures(tx: Transaction, account: AccountSigners): string[] {
+  if (tx.signatures.length === 0) {
+    return [];
+  }
+
+  const hash = tx.hash();
+  const activeSigners = account.signers
+    .filter((s) => s.weight > 0 && s.key.startsWith("G"))
+    .map((s) => {
+      const kp = Keypair.fromPublicKey(s.key);
+      return {
+        key: s.key,
+        kp,
+        hint: Buffer.from(kp.signatureHint()),
+      };
+    });
+
+  const verified = new Set<string>();
+
+  for (const sig of tx.signatures) {
+    const sigHint = Buffer.from(sig.hint.value);
+    const candidates = activeSigners.filter((s) => sigHint.equals(s.hint));
+
+    if (candidates.length === 0) {
+      throw new AppError("Transaction contains a signature from an unknown signer", {
+        code: "UNKNOWN_SIGNER",
+        status: 400,
+      });
+    }
+
+    let matchedKey: string | null = null;
+    for (const candidate of candidates) {
+      try {
+        if (candidate.kp.verify(hash, sig.signature)) {
+          matchedKey = candidate.key;
+          break;
+        }
+      } catch {
+        // Malformed signature bytes — fall through to INVALID_SIGNATURE
+      }
+    }
+
+    if (!matchedKey) {
+      throw new AppError("Transaction contains an invalid signature", {
+        code: "INVALID_SIGNATURE",
+        status: 400,
+      });
+    }
+
+    verified.add(matchedKey);
+  }
+
+  return [...verified];
+}
+
 export function weightOf(signers: string[], account: AccountSigners): number {
   return account.signers
     .filter((s) => signers.includes(s.key))

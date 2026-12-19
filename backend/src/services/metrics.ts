@@ -8,10 +8,95 @@
 
 type Labels = Record<string, string>;
 
-function labelKey(labels: Labels): string {
+const LABEL_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+
+export const DEFAULT_HISTOGRAM_BUCKETS: readonly number[] = [
+  1, 5, 10, 25, 50, 100, 250, 500, 1000, 5000, 30000,
+];
+
+/**
+ * Escapes a Prometheus label value per the text exposition format spec:
+ * backslash (`\\`), double-quote (`\"`), and line feed (`\n`).
+ */
+export function escapeLabelValue(value: string): string {
+  return String(value)
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, "\\n");
+}
+
+/**
+ * Escapes a `# HELP` docstring per the Prometheus text exposition format spec:
+ * backslash (`\\`) and line feed (`\n`).
+ */
+export function escapeHelp(help: string): string {
+  return String(help).replace(/\\/g, "\\\\").replace(/\n/g, "\\n");
+}
+
+/** Formats a numeric sample value for Prometheus exposition (`+Inf`, `-Inf`, `NaN`). */
+export function formatPrometheusValue(value: number): string {
+  if (Number.isNaN(value)) return "NaN";
+  if (value === Infinity) return "+Inf";
+  if (value === -Infinity) return "-Inf";
+  return String(value);
+}
+
+/**
+ * Generates `count` linear histogram bucket upper bounds starting at `start`
+ * with spacing `width`.
+ */
+export function linearBuckets(start: number, width: number, count: number): number[] {
+  if (!Number.isFinite(start) || !Number.isFinite(width) || width <= 0 || count < 1) {
+    throw new Error("linearBuckets requires finite start, positive width, and count >= 1");
+  }
+  return Array.from({ length: Math.floor(count) }, (_, i) => start + i * width);
+}
+
+/**
+ * Generates `count` exponential histogram bucket upper bounds starting at `start`
+ * multiplied by `factor` each step.
+ */
+export function exponentialBuckets(start: number, factor: number, count: number): number[] {
+  if (!Number.isFinite(start) || start <= 0 || !Number.isFinite(factor) || factor <= 1 || count < 1) {
+    throw new Error("exponentialBuckets requires start > 0, factor > 1, and count >= 1");
+  }
+  const buckets: number[] = [];
+  let current = start;
+  for (let i = 0; i < Math.floor(count); i += 1) {
+    buckets.push(current);
+    current *= factor;
+  }
+  return buckets;
+}
+
+/**
+ * Parses a comma-separated bucket config string (e.g. from an env var) into
+ * sorted, deduplicated finite numbers, falling back to `fallback` if empty or invalid.
+ */
+export function parseBucketConfig(
+  raw: string | undefined,
+  fallback: readonly number[] = DEFAULT_HISTOGRAM_BUCKETS
+): number[] {
+  if (!raw || raw.trim().length === 0) {
+    return normalizeBuckets(fallback);
+  }
+  const parsed = raw
+    .split(",")
+    .map((part) => Number(part.trim()))
+    .filter((n) => Number.isFinite(n));
+  return parsed.length > 0 ? normalizeBuckets(parsed) : normalizeBuckets(fallback);
+}
+
+function normalizeBuckets(bounds: readonly number[]): number[] {
+  const unique = new Set(bounds.filter((b) => Number.isFinite(b)));
+  return [...unique].sort((a, b) => a - b);
+}
+
+function labelKey(labels: Labels, reservedKeys?: ReadonlySet<string>): string {
   return Object.keys(labels)
+    .filter((k) => LABEL_NAME_RE.test(k) && !reservedKeys?.has(k))
     .sort()
-    .map((k) => `${k}="${String(labels[k]).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`)
+    .map((k) => `${k}="${escapeLabelValue(labels[k])}"`)
     .join(",");
 }
 
@@ -34,9 +119,9 @@ export class Counter {
   }
 
   render(): string[] {
-    const lines = [`# HELP ${this.name} ${this.help}`, `# TYPE ${this.name} counter`];
+    const lines = [`# HELP ${this.name} ${escapeHelp(this.help)}`, `# TYPE ${this.name} counter`];
     for (const [key, value] of this.values) {
-      lines.push(`${this.name}${key ? `{${key}}` : ""} ${value}`);
+      lines.push(`${this.name}${key ? `{${key}}` : ""} ${formatPrometheusValue(value)}`);
     }
     return lines;
   }
@@ -48,17 +133,27 @@ interface HistogramSeries {
   count: number;
 }
 
+const HISTOGRAM_RESERVED_LABELS = new Set(["le"]);
+
 export class Histogram {
   private readonly series = new Map<string, HistogramSeries>();
+  private readonly bounds: number[];
 
   constructor(
     readonly name: string,
     readonly help: string,
-    private readonly bounds: number[] = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 5000, 30000]
-  ) {}
+    bounds: readonly number[] = DEFAULT_HISTOGRAM_BUCKETS
+  ) {
+    this.bounds = normalizeBuckets(bounds);
+  }
+
+  getBuckets(): readonly number[] {
+    return this.bounds;
+  }
 
   observe(value: number, labels: Labels = {}): void {
-    const key = labelKey(labels);
+    if (Number.isNaN(value)) return;
+    const key = labelKey(labels, HISTOGRAM_RESERVED_LABELS);
     let s = this.series.get(key);
     if (!s) {
       s = { buckets: this.bounds.map(() => 0), sum: 0, count: 0 };
@@ -72,7 +167,7 @@ export class Histogram {
   }
 
   count(labels: Labels = {}): number {
-    return this.series.get(labelKey(labels))?.count ?? 0;
+    return this.series.get(labelKey(labels, HISTOGRAM_RESERVED_LABELS))?.count ?? 0;
   }
 
   reset(): void {
@@ -80,14 +175,14 @@ export class Histogram {
   }
 
   render(): string[] {
-    const lines = [`# HELP ${this.name} ${this.help}`, `# TYPE ${this.name} histogram`];
+    const lines = [`# HELP ${this.name} ${escapeHelp(this.help)}`, `# TYPE ${this.name} histogram`];
     for (const [key, s] of this.series) {
       const prefix = key ? `${key},` : "";
       this.bounds.forEach((bound, i) => {
         lines.push(`${this.name}_bucket{${prefix}le="${bound}"} ${s.buckets[i]}`);
       });
       lines.push(`${this.name}_bucket{${prefix}le="+Inf"} ${s.count}`);
-      lines.push(`${this.name}_sum${key ? `{${key}}` : ""} ${s.sum}`);
+      lines.push(`${this.name}_sum${key ? `{${key}}` : ""} ${formatPrometheusValue(s.sum)}`);
       lines.push(`${this.name}_count${key ? `{${key}}` : ""} ${s.count}`);
     }
     return lines;
@@ -123,9 +218,9 @@ export class Gauge {
   }
 
   render(): string[] {
-    const lines = [`# HELP ${this.name} ${this.help}`, `# TYPE ${this.name} gauge`];
+    const lines = [`# HELP ${this.name} ${escapeHelp(this.help)}`, `# TYPE ${this.name} gauge`];
     for (const [key, value] of this.values) {
-      lines.push(`${this.name}${key ? `{${key}}` : ""} ${value}`);
+      lines.push(`${this.name}${key ? `{${key}}` : ""} ${formatPrometheusValue(value)}`);
     }
     return lines;
   }

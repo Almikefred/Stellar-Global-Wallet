@@ -54,6 +54,23 @@ export function signManifest<T>(manifest: T, secretKey: string): SignedManifest<
   return { manifest, publicKey: keypair.publicKey(), signature: Buffer.from(signature).toString("base64") };
 }
 
+/** Type guard for the signed manifest envelope shape. */
+export function isSignedManifest<T = unknown>(value: unknown): value is SignedManifest<T> {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+  const candidate = value as Record<string, unknown>;
+  return (
+    "manifest" in candidate &&
+    candidate.manifest !== undefined &&
+    candidate.manifest !== null &&
+    typeof candidate.publicKey === "string" &&
+    candidate.publicKey.trim().length > 0 &&
+    typeof candidate.signature === "string" &&
+    candidate.signature.trim().length > 0
+  );
+}
+
 /**
  * Verify a signed manifest against the pinned release keys and return the
  * manifest. Throws `ManifestVerificationError` if the signing key is not
@@ -63,7 +80,7 @@ export function verifySignedManifest<T>(signed: SignedManifest<T>, trustedPublic
   if (trustedPublicKeys.length === 0) {
     throw new ManifestVerificationError("no trusted manifest keys are pinned");
   }
-  if (!signed || typeof signed.signature !== "string" || typeof signed.publicKey !== "string") {
+  if (!isSignedManifest<T>(signed)) {
     throw new ManifestVerificationError("manifest is not signed");
   }
   if (!trustedPublicKeys.includes(signed.publicKey)) {

@@ -15,6 +15,7 @@ import {
   mergeSignatures,
   parseClassicTransaction,
   requiredWeightFor,
+  validateUploadedSignatures,
   verifiedSigners,
   weightOf,
 } from "../services/pendingTxs";
@@ -100,7 +101,7 @@ export function createPendingTxRouter(
       assertSigner(account, sub);
 
       const required = requiredWeightFor(tx, account);
-      const signers = verifiedSigners(tx, account);
+      const signers = validateUploadedSignatures(tx, account);
       const row = await inAccountScope(tx.source, (scoped) =>
         scoped.create({
           account: tx.source,
@@ -159,9 +160,11 @@ export function createPendingTxRouter(
             status: 409,
           });
         }
+        const incoming = parseClassicTransaction(req.body.xdr, networkPassphrase);
+        validateUploadedSignatures(incoming, account);
         const merged = mergeSignatures(
           parseClassicTransaction(row.xdr, networkPassphrase),
-          parseClassicTransaction(req.body.xdr, networkPassphrase)
+          incoming
         );
         const signers = verifiedSigners(merged, account);
         const updated = await inAccountScope(row.account, (scoped) =>
