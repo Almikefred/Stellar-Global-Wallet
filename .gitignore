@@ -15,6 +15,7 @@ dist/
 
 # Local change-summary files (not for version control)
 CHANGES-*.md
+CHANGES-385-388.md
 CHANGES.md
 changes.md
 PR-NOTES.md
