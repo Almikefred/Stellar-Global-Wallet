@@ -68,6 +68,54 @@ jobs:
         run: |
           echo "::error::Testnet e2e suite failed — see the 'Run testnet e2e suite' step above for which of build/sign/submit payment, path payment, or the contract call broke. This talks to real testnet infrastructure (Horizon, Soroban RPC, Friendbot), so also rule out a testnet outage before treating this as a code regression."
 
+      - name: Open or update tracking issue on failure
+        if: failure()
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const title = 'SDK smoke nightly failed';
+            const body = [
+              'The nightly SDK smoke / testnet e2e run (#454) failed.',
+              '',
+              `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              '',
+              'See the failed step in the run above for which of build/sign/submit payment, path payment, or the contract call broke.',
+            ].join('\n');
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'sdk-smoke-nightly',
+            });
+            if (existing.data.length === 0) {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: ['sdk-smoke-nightly'],
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.data[0].number,
+                body,
+              });
+            }
+
+      - name: Notify Slack on failure
+        if: failure()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          if [ -z "$SLACK_WEBHOOK_URL" ]; then
+            echo "::warning::SLACK_WEBHOOK_URL secret is not set; skipping Slack notification."
+            exit 0
+          fi
+          payload=$(printf '{"text":"SDK smoke nightly failed: %s/%s/actions/runs/%s"}' "${{ github.server_url }}" "${{ github.repository }}" "${{ github.run_id }}")
+          curl -sS -X POST -H 'Content-type: application/json' --data "$payload" "$SLACK_WEBHOOK_URL"
+
   next-protocol:
     # Weekly (Monday 04:00 UTC) or manual dispatch with next_protocol=true.
     if: github.event.schedule == '0 4 * * 1' || inputs.next_protocol

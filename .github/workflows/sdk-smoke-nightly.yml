@@ -12,6 +12,10 @@ name: SDK Smoke Test (Preview API)
 # "skipped" instead of failing and filing an issue every night — same
 # pattern as .github/workflows/backup-database.yml in the sibling
 # stellar-insights repo.
+#
+# On failure the job opens/updates a tracking issue and, when the
+# SLACK_WEBHOOK_URL secret is configured, posts a Slack notification so
+# maintainers are alerted instead of silently missing nightly failures.
 
 on:
   schedule:
@@ -106,6 +110,21 @@ jobs:
                 labels: ['sdk', 'bug'],
               });
             }
+
+      - name: Notify Slack on failure
+        if: failure() && github.event_name == 'schedule'
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          if [ -z "$SLACK_WEBHOOK_URL" ]; then
+            echo "::warning::SLACK_WEBHOOK_URL secret is not set; skipping Slack notification."
+            exit 0
+          fi
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          PAYLOAD=$(jq -n \
+            --arg text ":rotating_light: SDK smoke nightly failed — preview API may have drifted from the SDK. Run: ${RUN_URL}" \
+            '{text: $text}')
+          curl -fsS -X POST -H 'Content-Type: application/json' -d "$PAYLOAD" "$SLACK_WEBHOOK_URL"
 
       - name: Close tracking issue on success
         if: success() && steps.config.outputs.configured == 'true' && github.event_name == 'schedule'
