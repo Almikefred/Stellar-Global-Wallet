@@ -4,6 +4,13 @@ import { AppError } from "../errors/appError";
 
 /** Cached results are replayed for 24 hours; after that the key is free to reuse. */
 const TTL_SQL = "INTERVAL '24 hours'";
+export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_PURGE_BATCH_SIZE = 1000;
+const DEFAULT_PURGE_INTERVAL_MS = 60 * 60 * 1000;
+
+export function computeExpiresAt(nowMs: number = Date.now(), ttlMs: number = IDEMPOTENCY_TTL_MS): Date {
+  return new Date(nowMs + ttlMs);
+}
 
 export interface IdempotencyResult {
   hash: string;
@@ -242,6 +249,62 @@ export async function cacheResult(
        WHERE idempotency_keys.created_at <= NOW() - ${TTL_SQL}`,
     [sourcePublicKey, idempotencyKey, hash, successful]
   );
+}
+
+/**
+ * Purge expired idempotency keys in bounded batches so the table cannot grow
+ * without bound (#413). Deletes rows whose `expires_at` (or fallback
+ * `created_at + 24h`) has passed.
+ */
+export async function purgeExpiredIdempotencyKeys(
+  db: Queryable = pool,
+  options: { batchSize?: number; now?: Date } = {}
+): Promise<number> {
+  const batchSize = Math.max(1, Math.floor(options.batchSize ?? DEFAULT_PURGE_BATCH_SIZE));
+  const now = options.now ?? new Date();
+  try {
+    const result = await db.query(
+      `DELETE FROM idempotency_keys
+       WHERE ctid IN (
+         SELECT ctid FROM idempotency_keys
+         WHERE COALESCE(expires_at, created_at + ${TTL_SQL}) <= $1
+         LIMIT $2
+       )`,
+      [now, batchSize]
+    );
+    return result.rowCount ?? 0;
+  } catch (err) {
+    throw translateIdempotencyStoreError(err);
+  }
+}
+
+/**
+ * Starts a periodic background cleanup job that purges expired idempotency
+ * keys (#413). Returns a stop function.
+ */
+export function startIdempotencyPurgeJob(
+  options: {
+    intervalMs?: number;
+    batchSize?: number;
+    db?: Queryable;
+    onError?: (err: unknown) => void;
+  } = {}
+): () => void {
+  const intervalMs = options.intervalMs ?? DEFAULT_PURGE_INTERVAL_MS;
+  const run = () => {
+    purgeExpiredIdempotencyKeys(options.db ?? pool, { batchSize: options.batchSize }).catch(
+      (err) => {
+        if (options.onError) {
+          options.onError(err);
+        } else {
+          console.error("[idempotency] purge failed", (err as Error).message);
+        }
+      }
+    );
+  };
+  const timer = setInterval(run, intervalMs);
+  timer.unref();
+  return () => clearInterval(timer);
 }
 
 // Re-export for callers that want explicit error handling.

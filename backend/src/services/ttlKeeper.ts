@@ -29,6 +29,8 @@ import { SorobanService } from "./soroban";
 const LEDGERS_PER_DAY = 17_280;
 /** Matches the contract's PERSISTENT_TTL_THRESHOLD: extending above it is a no-op on-chain. */
 export const EXTEND_BELOW_LEDGERS = LEDGERS_PER_DAY * 7;
+/** Default estimated fee per `extend_user_ttl` invocation in stroops (#408). */
+export const DEFAULT_EXTEND_FEE_STROOPS = 100_000;
 
 function persistentKey(contractId: string, key: StellarSdk.xdr.ScVal): StellarSdk.xdr.LedgerKey {
   return StellarSdk.xdr.LedgerKey.contractData(
@@ -69,6 +71,10 @@ export interface TtlKeeperDeps {
   extendUserTtl(user: string): Promise<void>;
   alert: OpsAlertSink;
   alertBelowLedgers: number;
+  /** Optional per-run fee budget in stroops (#408). When set, extensions stop once exhausted. */
+  feeBudgetStroops?: number;
+  /** Optional fee estimator per wallet extension in stroops (defaults to DEFAULT_EXTEND_FEE_STROOPS). */
+  estimateExtendFeeStroops?: (user: string) => Promise<number>;
 }
 
 export interface WalletTtlReport {
@@ -76,13 +82,23 @@ export interface WalletTtlReport {
   /** Smallest remaining TTL (ledgers) across live entries; null if the wallet has none. */
   minRemaining: number | null;
   extended: boolean;
+  skippedDueToBudget?: boolean;
+  feeStroops?: number;
+  error?: string;
+}
+
+interface WalletInspection {
+  user: string;
+  minRemaining: number | null;
+  archived: boolean;
+  needsExtend: boolean;
   error?: string;
 }
 
 export class TtlKeeper {
   constructor(private readonly deps: TtlKeeperDeps) {}
 
-  async checkWallet(user: string, latestLedger: number): Promise<WalletTtlReport> {
+  private async inspectWallet(user: string, latestLedger: number): Promise<WalletInspection> {
     const { deps } = this;
     try {
       const codes = await deps.getAssetCodes(user);
@@ -96,7 +112,9 @@ export class TtlKeeper {
       // UserAssets is written by add_asset; if it has data but is not live
       // any more, it is archived and needs a restore + extend.
       const archived = codes.length > 0 && !liveUntil.has(keys[0].toXDR("base64"));
-      if (minRemaining === null && !archived) return { user, minRemaining, extended: false };
+      if (minRemaining === null && !archived) {
+        return { user, minRemaining, archived: false, needsExtend: false };
+      }
 
       if (archived || (minRemaining !== null && minRemaining < deps.alertBelowLedgers)) {
         await deps.alert({
@@ -107,9 +125,9 @@ export class TtlKeeper {
           details: { user, minRemaining, latestLedger, archived },
         });
       }
-      const extended = archived || (minRemaining !== null && minRemaining < EXTEND_BELOW_LEDGERS);
-      if (extended) await deps.extendUserTtl(user);
-      return { user, minRemaining, extended };
+
+      const needsExtend = archived || (minRemaining !== null && minRemaining < EXTEND_BELOW_LEDGERS);
+      return { user, minRemaining, archived, needsExtend };
     } catch (err) {
       const message = (err as Error).message;
       await deps.alert({
@@ -117,18 +135,121 @@ export class TtlKeeper {
         message: `TTL keeper failed for ${user}: ${message}`,
         details: { user },
       });
-      return { user, minRemaining: null, extended: false, error: message };
+      return { user, minRemaining: null, archived: false, needsExtend: false, error: message };
     }
   }
 
-  /** One sweep over every active wallet. Never throws for a single wallet's failure. */
+  async checkWallet(user: string, latestLedger: number): Promise<WalletTtlReport> {
+    const inspection = await this.inspectWallet(user, latestLedger);
+    if (inspection.error) {
+      return { user, minRemaining: null, extended: false, error: inspection.error };
+    }
+    if (!inspection.needsExtend) {
+      return { user, minRemaining: inspection.minRemaining, extended: false };
+    }
+    try {
+      await this.deps.extendUserTtl(user);
+      return { user, minRemaining: inspection.minRemaining, extended: true };
+    } catch (err) {
+      const message = (err as Error).message;
+      await this.deps.alert({
+        kind: "ttl_extend_failed",
+        message: `TTL keeper failed for ${user}: ${message}`,
+        details: { user },
+      });
+      return { user, minRemaining: inspection.minRemaining, extended: false, error: message };
+    }
+  }
+
+  /**
+   * One sweep over every active wallet (#408).
+   * Inspects all wallets, orders those needing extension by urgency (archived
+   * first, then lowest remaining TTL), and enforces `feeBudgetStroops` when set,
+   * emitting `ttl_budget_exhausted` if the budget runs out before all entries
+   * are extended. Never throws for a single wallet's failure.
+   */
   async runOnce(): Promise<WalletTtlReport[]> {
     const latest = await this.deps.getLatestLedger();
     const wallets = await this.deps.listActiveWallets();
-    const reports: WalletTtlReport[] = [];
+    const inspections: WalletInspection[] = [];
     for (const user of wallets) {
-      reports.push(await this.checkWallet(user, latest));
+      inspections.push(await this.inspectWallet(user, latest));
     }
+
+    const urgency = (item: WalletInspection): number => {
+      if (item.archived) return Number.NEGATIVE_INFINITY;
+      return item.minRemaining ?? Number.POSITIVE_INFINITY;
+    };
+
+    const prioritized = [...inspections].sort((a, b) => urgency(a) - urgency(b));
+    const budget = this.deps.feeBudgetStroops;
+    let spentFeeStroops = 0;
+    let budgetAlerted = false;
+    const reports: WalletTtlReport[] = [];
+
+    for (const item of prioritized) {
+      if (item.error) {
+        reports.push({ user: item.user, minRemaining: null, extended: false, error: item.error });
+        continue;
+      }
+      if (!item.needsExtend) {
+        reports.push({ user: item.user, minRemaining: item.minRemaining, extended: false });
+        continue;
+      }
+
+      const estimatedFee = this.deps.estimateExtendFeeStroops
+        ? await this.deps.estimateExtendFeeStroops(item.user)
+        : DEFAULT_EXTEND_FEE_STROOPS;
+
+      if (budget !== undefined && spentFeeStroops + estimatedFee > budget) {
+        if (!budgetAlerted) {
+          budgetAlerted = true;
+          await this.deps.alert({
+            kind: "ttl_budget_exhausted",
+            severity: "critical",
+            message: `TTL keeper fee budget exhausted (${spentFeeStroops}/${budget} stroops)`,
+            details: {
+              spentFeeStroops,
+              feeBudgetStroops: budget,
+              nextUser: item.user,
+              nextMinRemaining: item.minRemaining,
+            },
+          });
+        }
+        reports.push({
+          user: item.user,
+          minRemaining: item.minRemaining,
+          extended: false,
+          skippedDueToBudget: true,
+        });
+        continue;
+      }
+
+      try {
+        await this.deps.extendUserTtl(item.user);
+        spentFeeStroops += estimatedFee;
+        reports.push({
+          user: item.user,
+          minRemaining: item.minRemaining,
+          extended: true,
+          feeStroops: estimatedFee,
+        });
+      } catch (err) {
+        const message = (err as Error).message;
+        await this.deps.alert({
+          kind: "ttl_extend_failed",
+          message: `TTL keeper failed for ${item.user}: ${message}`,
+          details: { user: item.user },
+        });
+        reports.push({
+          user: item.user,
+          minRemaining: item.minRemaining,
+          extended: false,
+          error: message,
+        });
+      }
+    }
+
     return reports;
   }
 }

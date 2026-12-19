@@ -91,12 +91,24 @@ export function parseUpgradeEvent(ev: RawEvent): UpgradeEventRecord | null {
   return { kind: "executed", ...base };
 }
 
+export interface UserUpgradeNotification {
+  contractId: string;
+  eventId: string;
+  actor: string;
+  wasmHash: string;
+  ledger: number;
+  readyAtLedger?: number;
+  estimatedExecutableAt: string | null;
+}
+
 export interface UpgradeWatcherDeps {
   contractId: string;
   fetchEvents(startLedger: number | undefined): Promise<{ events: RawEvent[]; latestLedger: number }>;
   alert: OpsAlertSink;
   /** Optional WASM upload pre-check (#366); re-run for the pending proposal on each poll. */
   checkWasmUploaded?: WasmUploadChecker;
+  /** Optional user notification hook (push/email) triggered on upgrade proposals (#409). */
+  notifyUsers?: (notification: UserUpgradeNotification) => Promise<void>;
 }
 
 export class UpgradeWatcher {
@@ -117,9 +129,32 @@ export class UpgradeWatcher {
       this.pendingWasmUploaded = null;
       await this.deps.alert({
         kind: "upgrade_proposed",
+        severity: "critical",
         message: `Contract upgrade proposed to wasm ${record.wasmHash}, executable from ledger ${record.readyAtLedger}`,
         details: { contractId: this.deps.contractId, ...record },
       });
+      if (this.deps.notifyUsers) {
+        const estimatedExecutableAt =
+          this.lastCheckedLedger !== null && record.readyAtLedger !== undefined
+            ? new Date(
+                Date.now() +
+                  Math.max(0, record.readyAtLedger - this.lastCheckedLedger) * LEDGER_SECONDS * 1000
+              ).toISOString()
+            : null;
+        try {
+          await this.deps.notifyUsers({
+            contractId: this.deps.contractId,
+            eventId: record.eventId,
+            actor: record.actor,
+            wasmHash: record.wasmHash,
+            ledger: record.ledger,
+            readyAtLedger: record.readyAtLedger,
+            estimatedExecutableAt,
+          });
+        } catch (err) {
+          console.error("[upgrade-watcher] user notification failed", (err as Error).message);
+        }
+      }
     } else {
       if (this.pending && this.pending.wasmHash === record.wasmHash) {
         this.pending = null;
@@ -217,6 +252,14 @@ export function getUpgradeWatcherStatus(): UpgradeStatus {
     pending: null,
     history: [],
   };
+}
+
+/**
+ * Public pending-upgrade summary for inclusion in client config endpoints (#409).
+ * Returns null when no upgrade proposal is currently pending.
+ */
+export function getPendingUpgradeConfig(): UpgradeStatus["pending"] {
+  return getUpgradeWatcherStatus().pending;
 }
 
 /** Test hook. */
