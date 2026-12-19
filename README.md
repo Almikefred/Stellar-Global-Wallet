@@ -20,6 +20,14 @@ The `.env.example` points at a real testnet contract with a demo user, so read e
 
 ## CI and nightly smoke tests
 
-- `.github/workflows/sdk-smoke-nightly.yml` runs the SDK smoke tests every night.
-- On failure, the workflow opens or updates a tracking issue (label `nightly-failure`) and posts a Slack notification to the maintainers channel.
-- To enable Slack alerts, configure the `SLACK_WEBHOOK_URL` repository secret. Without it, the issue is still opened/updated so failures remain visible.
+<!-- handsoff-issue-426 -->
+- #426: Route tests for `routes/assets.ts`
+
+<!-- handsoff-issue-432 -->
+- #432: Route tests for `routes/price.ts`
+
+<!-- handsoff-issue-434 -->
+- #434: Route tests for `routes/transactions.ts`
+
+<!-- handsoff-issue-436 -->
+- #436: Wallet routes: split `routes/wallet.ts` by concern

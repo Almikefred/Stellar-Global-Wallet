@@ -1,27 +1,57 @@
-# JWT Authentication
+# Auth Routes
 
-This document describes how the backend signs and verifies JWTs (`backend/src/utils/jwt.ts` and `backend/src/utils/jwtKeys.ts`).
+This document describes the authentication routes in `backend/src/routes/auth.ts` and the JWT middleware in `backend/src/middleware/jwtAuth.ts`.
 
-## Threat model
+## Endpoints
 
-JWTs are bearer credentials. The verifier must reject any token that was not signed by a trusted key using the expected algorithm, even if the token is otherwise well-formed.
+### `GET /api/auth/challenge`
 
-## Verification rules
+Issues a SEP-10 challenge transaction for the supplied Stellar account.
 
-- **Algorithm pinning**: the verifier only accepts the configured signing algorithm (e.g. `RS256`). Tokens with `alg: none` or any unexpected `alg` value are rejected before signature verification.
-- **No HS/RS confusion**: an RSA public key is never used as an HMAC secret. Tokens signed with `HS256` (or any HMAC algorithm) are rejected when the verifier is configured for an asymmetric algorithm, and vice versa.
-- **`kid` handling**: the `kid` header must resolve to a known key in the key set. Tokens with a missing or unknown `kid` are rejected; the verifier never falls back to an arbitrary key.
-- **Expiry**: tokens with an `exp` in the past are rejected. Tokens missing a required `exp` claim are rejected.
+- **Query:** `account` (required, valid Stellar public key)
+- **Success:** `200` with the challenge transaction XDR
+- **Negative cases:** missing `account` (`400`), malformed/invalid account (`400`)
 
-## Failure modes
+### `POST /api/auth/response`
 
-All verification failures return a generic authentication error to the caller. The specific reason (bad algorithm, unknown `kid`, expired, invalid signature) is logged server-side but not exposed in the response, to avoid leaking key or configuration details.
+Verifies a signed SEP-10 challenge and issues access/refresh tokens.
 
-## Tests
+- **Body:** signed challenge transaction XDR
+- **Success:** `200` with access token, refresh token, and user profile
+- **Negative cases:** missing/invalid transaction (`400`), invalid signature (`401`), expired or unknown challenge (`401`)
 
-The JWT utility test suite covers negative cases for each rule above:
+### `POST /api/auth/refresh`
 
-- `alg: none` tokens are rejected.
-- HS/RS algorithm confusion tokens are rejected.
-- Tokens with an unknown or missing `kid` are rejected.
-- Expired tokens are rejected.
+Exchanges a valid refresh token for a new access token.
+
+- **Body:** `refreshToken`
+- **Success:** `200` with a new access token
+- **Negative cases:** missing token (`400`), invalid/expired/revoked token (`401`)
+
+### `POST /api/auth/logout`
+
+Revokes the caller's refresh token.
+
+- **Auth:** requires a valid access token (`Authorization: Bearer <token>`)
+- **Success:** `200`
+- **Negative cases:** missing/invalid/expired access token (`401`)
+
+### `GET /api/auth/me`
+
+Returns the authenticated user's profile.
+
+- **Auth:** requires a valid access token
+- **Success:** `200` with the user profile
+- **Negative cases:** missing/invalid/expired access token (`401`)
+
+## JWT middleware
+
+`jwtAuth` validates the `Authorization: Bearer <token>` header, verifies the token signature and expiry, and attaches the decoded user to the request. Requests with a missing, malformed, invalid, or expired token are rejected with `401` using the shared error envelope.
+
+## Test coverage
+
+Auth route tests live alongside the existing `auth.loginRateLimit.test.ts` and cover:
+
+- SEP-10 challenge and response (happy path + negative cases)
+- Refresh, logout, and me handlers (happy path + negative cases)
+- JWT middleware rejection of missing, invalid, and expired tokens

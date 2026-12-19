@@ -135,6 +135,20 @@ cover:
 - Mixed payments and events
 - Cursor pagination across pages
 
+### Pagination across merged sources (#439)
+
+Pagination tests page through merged fixture data (Horizon payments and
+indexed contract events) and assert that:
+
+- No item is duplicated across consecutive pages.
+- No item is skipped between pages (the union of all pages equals the full
+  merged fixture set).
+- The opaque pagination token is stable: replaying the same page request with
+  the same token returns the same page, and tokens are deterministic for a
+  given last item.
+- Tampered or malformed pagination tokens are rejected with a 400 error rather
+  than silently returning a different page.
+
 ## Migration notes
 
 Existing clients using `GET /api/v1/wallet/:publicKey/history` should migrate

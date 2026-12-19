@@ -1,7 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { detectLookalike, precheckDestination } from "../src/security/index.js";
+import {
+  detectLookalike,
+  precheckDestination,
+  normalizeConfusables,
+  hasConfusables,
+  isConfusableLookalike,
+} from "../src/security/index.js";
 
 const REAL_CONTACT = "GABCD111111111111111111111111111111111111111111WXYZ";
 // Crafted to share REAL_CONTACT's first 4 and last 4 characters but differ
@@ -34,4 +40,27 @@ test("precheckDestination checks both contacts and recent counterparties", () =>
   assert.deepEqual(viaRecent, { address: CRAFTED_LOOKALIKE, matchedAgainst: REAL_CONTACT });
 
   assert.equal(precheckDestination(UNRELATED, [REAL_CONTACT], [REAL_CONTACT]), null);
+});
+
+test("normalizeConfusables maps Cyrillic and Greek homoglyphs to ASCII", () => {
+  // Cyrillic С (U+0421) and Greek Α (U+0391)
+  assert.equal(normalizeConfusables("USD\u0421"), "USDC");
+  assert.equal(normalizeConfusables("\u0391BC"), "ABC");
+});
+
+test("hasConfusables detects Cyrillic and Greek lookalikes", () => {
+  assert.equal(hasConfusables("USD\u0421"), true);
+  assert.equal(hasConfusables("\u0391BC"), true);
+  assert.equal(hasConfusables("USDC"), false);
+});
+
+test("isConfusableLookalike flags Cyrillic 'USDС' against 'USDC'", () => {
+  assert.equal(isConfusableLookalike("USD\u0421", "USDC"), true);
+  assert.equal(isConfusableLookalike("USDC", "USDC"), false);
+  assert.equal(isConfusableLookalike("EURC", "USDC"), false);
+});
+
+test("isConfusableLookalike flags Greek lookalike domains", () => {
+  // Greek omicron (U+03BF) in place of ASCII 'o'
+  assert.equal(isConfusableLookalike("stellar\u03BFrgs", "stellarorgs"), true);
 });
