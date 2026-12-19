@@ -8,6 +8,25 @@ export interface NetworkCheck {
   walletLabel: string;
 }
 
+/** Typed error thrown when a wallet's network passphrase differs from the expected one. */
+export class NetworkMismatchError extends WalletError {
+  readonly expectedPassphrase: string;
+  readonly actualPassphrase: string;
+  readonly walletLabel: string;
+
+  constructor(adapterName: string, expectedPassphrase: string, actualPassphrase: string, walletLabel: string) {
+    const expected = networkFromPassphrase(expectedPassphrase);
+    super(
+      "WRONG_NETWORK",
+      `${adapterName} is on ${walletLabel}. Switch it to ${expected ? NETWORK_LABELS[expected] : "the expected network"} and try again.`,
+    );
+    this.name = "NetworkMismatchError";
+    this.expectedPassphrase = expectedPassphrase;
+    this.actualPassphrase = actualPassphrase;
+    this.walletLabel = walletLabel;
+  }
+}
+
 /** Compare the wallet's network with the passphrase the app/backend expects. */
 export async function checkWalletNetwork(adapter: WalletAdapter, expectedPassphrase: string): Promise<NetworkCheck> {
   const wallet = await adapter.getNetwork();
@@ -19,14 +38,15 @@ export async function checkWalletNetwork(adapter: WalletAdapter, expectedPassphr
   };
 }
 
-/** Throws WRONG_NETWORK when the wallet is on another network. */
+/** Throws NetworkMismatchError when the wallet is on another network. */
 export async function assertWalletNetwork(adapter: WalletAdapter, expectedPassphrase: string): Promise<void> {
   const check = await checkWalletNetwork(adapter, expectedPassphrase);
   if (!check.ok) {
-    const expected = networkFromPassphrase(expectedPassphrase);
-    throw new WalletError(
-      "WRONG_NETWORK",
-      `${adapter.name} is on ${check.walletLabel}. Switch it to ${expected ? NETWORK_LABELS[expected] : "the expected network"} and try again.`,
+    throw new NetworkMismatchError(
+      adapter.name,
+      expectedPassphrase,
+      check.wallet.networkPassphrase,
+      check.walletLabel,
     );
   }
 }

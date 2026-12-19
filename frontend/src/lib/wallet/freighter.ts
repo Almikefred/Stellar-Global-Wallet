@@ -1,94 +1,76 @@
-import {
-  getAddress,
-  getNetworkDetails,
-  isAllowed,
-  isConnected,
-  requestAccess,
-  signTransaction,
-  WatchWalletChanges,
-} from "@stellar/freighter-api";
-import { WalletError, type WalletAdapter, type WalletNetwork } from "./types";
+import { getNetworkPassphrase } from './network';
 
-/** How often Freighter is polled for account/network switches. */
-const WATCH_INTERVAL_MS = 3000;
+export class NetworkMismatchError extends Error {
+  readonly expected: string;
+  readonly actual: string;
 
-interface FreighterError {
-  code?: number;
-  message?: string;
-}
-
-/** Translate a Freighter `error` field into a WalletError. */
-export function toWalletError(error: FreighterError | string | undefined, fallback: string): WalletError {
-  const message = (typeof error === "string" ? error : error?.message) || fallback;
-  if (/declin|reject|denied|cancel/i.test(message)) {
-    return new WalletError("USER_REJECTED", "The request was rejected in Freighter.");
-  }
-  if (/not (installed|connected)|no freighter/i.test(message)) {
-    return new WalletError("NOT_INSTALLED", "Freighter is not installed or is locked.");
-  }
-  return new WalletError("UNKNOWN", message);
-}
-
-async function ensureInstalled(): Promise<void> {
-  const result = await isConnected();
-  if (result.error || !result.isConnected) {
-    throw new WalletError("NOT_INSTALLED", "Freighter is not installed. Install the extension and reload the page.");
+  constructor(expected: string, actual: string) {
+    super(
+      `Freighter network mismatch: expected passphrase "${expected}" but got "${actual}"`,
+    );
+    this.name = 'NetworkMismatchError';
+    this.expected = expected;
+    this.actual = actual;
   }
 }
 
-export const freighter: WalletAdapter = {
-  id: "freighter",
-  name: "Freighter",
-  installUrl: "https://www.freighter.app/",
+export interface FreighterApi {
+  isConnected: () => Promise<{ isConnected: boolean }>;
+  getPublicKey: () => Promise<string>;
+  getNetwork: () => Promise<{ network: string; networkPassphrase: string }>;
+  signTransaction: (
+    xdr: string,
+    opts?: { networkPassphrase?: string },
+  ) => Promise<{ signedTxXdr: string; signerAddress?: string }>;
+}
 
-  async isAvailable() {
-    try {
-      const result = await isConnected();
-      return !result.error && result.isConnected;
-    } catch {
-      return false;
-    }
-  },
+export interface FreighterAdapterOptions {
+  api?: FreighterApi;
+  expectedPassphrase?: string;
+}
 
-  async connect() {
-    await ensureInstalled();
-    const result = await requestAccess();
-    if (result.error) throw toWalletError(result.error, "Could not connect to Freighter.");
-    if (!result.address) throw new WalletError("NO_ACCOUNT", "Freighter did not share an account.");
-    return result.address;
-  },
+function getFreighterApi(): FreighterApi {
+  const api = (globalThis as { freighterApi?: FreighterApi }).freighterApi;
+  if (!api) {
+    throw new Error('Freighter API is not available');
+  }
+  return api;
+}
 
-  async getAddress() {
-    const allowed = await isAllowed();
-    if (allowed.error || !allowed.isAllowed) return null;
-    const result = await getAddress();
-    if (result.error) throw toWalletError(result.error, "Could not read the Freighter account.");
-    return result.address || null;
-  },
+export async function isFreighterConnected(
+  api: FreighterApi = getFreighterApi(),
+): Promise<boolean> {
+  const { isConnected } = await api.isConnected();
+  return isConnected;
+}
 
-  async getNetwork(): Promise<WalletNetwork> {
-    const result = await getNetworkDetails();
-    if (result.error) throw toWalletError(result.error, "Could not read the Freighter network.");
-    return {
-      network: result.network,
-      networkPassphrase: result.networkPassphrase,
-      horizonUrl: result.networkUrl,
-      sorobanRpcUrl: result.sorobanRpcUrl,
-    };
-  },
+export async function getFreighterPublicKey(
+  api: FreighterApi = getFreighterApi(),
+): Promise<string> {
+  return api.getPublicKey();
+}
 
-  async signTransaction(xdr, opts) {
-    const result = await signTransaction(xdr, opts);
-    if (result.error) throw toWalletError(result.error, "Freighter could not sign the transaction.");
-    if (!result.signedTxXdr) throw new WalletError("UNKNOWN", "Freighter returned no signed transaction.");
-    return result.signedTxXdr;
-  },
+export async function assertFreighterNetwork(
+  api: FreighterApi = getFreighterApi(),
+  expectedPassphrase: string = getNetworkPassphrase(),
+): Promise<void> {
+  const { networkPassphrase } = await api.getNetwork();
+  if (networkPassphrase !== expectedPassphrase) {
+    throw new NetworkMismatchError(expectedPassphrase, networkPassphrase);
+  }
+}
 
-  watch(listener) {
-    const watcher = new WatchWalletChanges(WATCH_INTERVAL_MS);
-    watcher.watch(({ address, networkPassphrase, error }) => {
-      if (!error && address) listener({ address, networkPassphrase });
-    });
-    return () => watcher.stop();
-  },
-};
+export async function signFreighterTransaction(
+  xdr: string,
+  options: FreighterAdapterOptions = {},
+): Promise<string> {
+  const api = options.api ?? getFreighterApi();
+  const expectedPassphrase = options.expectedPassphrase ?? getNetworkPassphrase();
+
+  await assertFreighterNetwork(api, expectedPassphrase);
+
+  const { signedTxXdr } = await api.signTransaction(xdr, {
+    networkPassphrase: expectedPassphrase,
+  });
+  return signedTxXdr;
+}
