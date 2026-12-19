@@ -12,6 +12,10 @@
  * Works in Node, browsers and React Native: it only depends on
  * `@stellar/stellar-sdk`, which has no Node-only requirements in its
  * contract-client runtime path.
+ *
+ * Bundle size: this entry point is side-effect-free (`"sideEffects": false`
+ * in `package.json`) so bundlers can tree-shake unused exports. The size
+ * budget is enforced in CI via `size-limit` (see `.size-limit.json`).
  */
 import { Client as GlobeWalletClient } from "@globe-wallet/bindings-globe-wallet";
 import type { ClientOptions as GlobeWalletClientOptions } from "@stellar/stellar-sdk/contract";

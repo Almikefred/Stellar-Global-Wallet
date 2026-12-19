@@ -31,6 +31,8 @@ jobs:
         working-directory: .
       - run: npm run type-check
       - run: npm test
+      - name: Bundle size budget
+        run: npx --no-install size-limit
 
   sdk-kotlin:
     name: SDK (Kotlin)

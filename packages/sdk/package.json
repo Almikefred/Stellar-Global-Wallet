@@ -18,6 +18,14 @@
     "README.md"
   ],
   "sideEffects": false,
+  "size-limit": [
+    {
+      "name": "SDK entry (ESM)",
+      "path": "dist/index.js",
+      "limit": "150 kB",
+      "gzip": true
+    }
+  ],
   "publishConfig": {
     "access": "public",
     "provenance": true
@@ -30,6 +38,7 @@
   "scripts": {
     "build": "tsc",
     "type-check": "tsc --noEmit",
+    "size": "size-limit",
     "test": "node --test --import tsx tests/validate.test.ts tests/format.test.ts tests/lookalike.test.ts tests/manifest.test.ts tests/client.test.ts tests/keystore.test.ts tests/token.test.ts",
     "test:smoke": "node --test --import tsx tests/smoke/preview-api.test.ts"
   },
@@ -38,6 +47,8 @@
     "@stellar/stellar-sdk": "^17.5.0"
   },
   "devDependencies": {
+    "size-limit": "^11.1.6",
+    "@size-limit/file": "^11.1.6",
     "tsx": "^4.7.1",
     "typescript": "^7.0.2"
   }
